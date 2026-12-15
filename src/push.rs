@@ -814,7 +814,10 @@ mod tests {
         let (_dir, db) = store();
         let camera = id();
         db.conn()
-            .execute("INSERT INTO cameras VALUES(?, '{}','',0,0)", [&camera])
+            .execute(
+                "INSERT INTO cameras(id,config,secret,priority,days) VALUES(?, '{}','',0,0)",
+                [&camera],
+            )
             .unwrap();
         db.start_event(&camera, "motion", 1).unwrap();
         let mut cursor = Cursor::new(&db).unwrap();

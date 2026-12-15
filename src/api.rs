@@ -357,17 +357,22 @@ async fn remove_user(State(a): State<App>, h: HeaderMap, Json(v): Json<Name>) ->
 async fn cameras(State(a): State<App>, h: HeaderMap) -> Api {
     let s = a.auth(&h)?;
     let mut list = Vec::new();
+    let usage = a.svc.store.camera_usage().map_err(internal)?;
     for cam in a.svc.store.cameras().map_err(internal)? {
         if !s.sees(&cam.id) {
             continue;
         }
-        if let Some(feed) = a.svc.feeds.lock().unwrap().get(&cam.id) {
-            list.push(json!(*feed.state.lock().unwrap()));
+        let mut item = if let Some(feed) = a.svc.feeds.lock().unwrap().get(&cam.id) {
+            json!(*feed.state.lock().unwrap())
         } else {
             let mut item = json!(cam);
             item["status"] = json!("storage");
-            list.push(item);
-        }
+            item
+        };
+        let (quota, used) = usage.get(&cam.id).copied().unwrap_or_default();
+        item["quota_mb"] = json!(quota / crate::store::MB);
+        item["used_mb"] = json!(used as f64 / crate::store::MB as f64);
+        list.push(item);
     }
     Ok(Json(Value::Array(list)))
 }
@@ -385,6 +390,7 @@ struct Edit {
     post: u32,
     priority: u8,
     days: u32,
+    quota_mb: Option<i64>,
     url: Option<String>,
     username: Option<String>,
     password: Option<String>,
@@ -412,6 +418,9 @@ async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit
             && data.pre <= 60
             && data.post <= 3600
             && data.days <= 3650
+            && data
+                .quota_mb
+                .is_none_or(|n| (0..=1_000_000_000).contains(&n))
             && data.zones.len() <= 16
             && data.zones.iter().all(|z| {
                 (3..=128).contains(&z.len()) && z.iter().flatten().all(|v| (0.0..=1.0).contains(v))
@@ -419,13 +428,17 @@ async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit
     )?;
     let store = &a.svc.store;
     let all = store.cameras().map_err(internal)?;
-    let (cid, mut ep) = if let Some(cid) = data.id {
+    let (cid, mut ep, current) = if let Some(cid) = data.id {
         let c = all.iter().find(|c| c.id == cid).ok_or(Code::NOT_FOUND)?;
-        (cid, store.endpoint(c).map_err(internal)?)
+        (cid, store.endpoint(c).map_err(internal)?, Some(c))
     } else {
         require(all.len() < 64)?;
-        (id(), Endpoint::default())
+        (id(), Endpoint::default(), None)
     };
+    let endpoint_changed = data.url.as_ref().is_some_and(|s| s != &ep.url)
+        || data.sub_url.as_ref().is_some_and(|s| s != &ep.sub_url)
+        || data.username.as_ref().is_some_and(|s| s != &ep.username)
+        || data.password.as_ref().is_some_and(|s| s != &ep.password);
     if let Some(url) = data.url {
         ep.url = url
     }
@@ -455,16 +468,38 @@ async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit
         post: data.post,
         days: data.days,
         priority: data.priority,
-        secret: String::new(),
+        secret: current.map(|c| c.secret.clone()).unwrap_or_default(),
     };
-    store.save_camera(&c, &ep).map_err(internal)?;
-    let saved = store
-        .cameras()
-        .map_err(internal)?
-        .into_iter()
-        .find(|c| c.id == cid)
-        .ok_or(Code::INTERNAL_SERVER_ERROR)?;
-    a.svc.start(saved).await.map_err(internal)?;
+    if let Some(quota) = data.quota_mb
+        && current == Some(&c)
+        && !endpoint_changed
+        && a.svc.feeds.lock().unwrap().contains_key(&cid)
+    {
+        // The active writer reads the cap before every write. Changing only
+        // this setting must not close a segment or interrupt the RTSP session.
+        store.set_camera_quota(&cid, quota).map_err(internal)?;
+    } else {
+        store
+            .save_camera(&c, &ep, data.quota_mb)
+            .map_err(internal)?;
+        let saved = store
+            .cameras()
+            .map_err(internal)?
+            .into_iter()
+            .find(|c| c.id == cid)
+            .ok_or(Code::INTERNAL_SERVER_ERROR)?;
+        a.svc.start(saved).await.map_err(internal)?;
+    }
+    if data.quota_mb.is_some_and(|n| n > 0) {
+        let store = store.clone();
+        let camera = cid.clone();
+        // Paused cameras have no active writer to run local rotation.
+        tokio::task::spawn_blocking(move || {
+            if store.maintain_camera(&camera).is_err() {
+                eprintln!("archive: camera rotation will retry");
+            }
+        });
+    }
     Ok(Json(json!({"id":cid})))
 }
 async fn snapshot(State(a): State<App>, h: HeaderMap, Path(cam): Path<String>) -> Api<Response> {
@@ -638,7 +673,7 @@ async fn system(State(a): State<App>, h: HeaderMap) -> Api {
     let store = &a.svc.store;
     let (quota, reserve, used) = store.usage().map_err(internal)?;
     Ok(Json(
-        json!({"quota_mb":quota/1000000,"reserve_mb":reserve/1000000,"used_mb":used/1000000,
+        json!({"quota_mb":quota/1000000,"reserve_mb":reserve/1000000,"used_mb":used as f64 / crate::store::MB as f64,
         "free_mb":store.free().unwrap_or(0)/1000000,"ready":store.ready(),"version":env!("CARGO_PKG_VERSION"),
         "resident_kib":resident_kib(),"hevc":cfg!(feature="hevc"),"uptime":a.svc.started.elapsed().as_secs()}),
     ))

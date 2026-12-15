@@ -293,7 +293,9 @@ fn set_durations(samples: &mut [Sample], previous: u32, next: Option<i64>) -> u3
 
 struct Segment {
     clip: Clip,
-    writer: Writer,
+    writer: Option<Writer>,
+    init: Vec<u8>,
+    limit: u64,
     first: i64,
     base: u64,
     sequence: u32,
@@ -304,7 +306,7 @@ struct Segment {
     period: u32,
 }
 impl Segment {
-    fn open(store: &Store, cam: &str, s: &Stamped) -> Result<Self> {
+    fn open(cam: &str, s: &Stamped) -> Result<Self> {
         ensure!(s.frame.key);
         let clip = Clip {
             id: id(),
@@ -315,17 +317,18 @@ impl Segment {
             protected: false,
         };
         let init = media::init(&s.frame.avcc, s.frame.width, s.frame.height);
-        store.reserve(cam, init.len() as u64, init.len() as u64)?;
-        let writer = Writer::create(&store.part(&clip)?, &init)?;
+        ensure!(!init.is_empty());
         Ok(Self {
             clip,
-            writer,
+            writer: None,
+            init,
+            limit: u64::MAX,
             first: s.frame.pts,
             base: 0,
             sequence: 1,
             batch: Vec::new(),
             bytes: 0,
-            written: init.len() as u64,
+            written: 0,
             last_flush: Instant::now(),
             period: 4500,
         })
@@ -351,9 +354,18 @@ impl Segment {
         );
         let frag = media::fragment(self.sequence, self.base, &self.batch);
         ensure!(!frag.is_empty());
-        self.written += frag.len() as u64;
-        store.reserve(&self.clip.camera, self.written, frag.len() as u64)?;
-        self.writer.append(&frag)?;
+        // Reserve a playable first fragment and its header together. A full
+        // protected quota must not produce an empty part at every retry.
+        let additional = (self.init.len() + frag.len()) as u64;
+        let total = self.written + additional;
+        self.limit = store.reserve(&self.clip.camera, total, additional)?;
+        if self.writer.is_none() {
+            self.writer = Some(Writer::create(&store.part(&self.clip)?, &self.init)?);
+            self.init = Vec::new();
+        }
+        self.writer.as_mut().unwrap().append(&frag)?;
+        self.written = total;
+        store.committed(&self.clip.camera);
         self.base += self
             .batch
             .iter()
@@ -367,6 +379,24 @@ impl Segment {
         status.last_saved = Some(self.clip.start + (self.base / 90) as i64);
         status.recording = true;
         Ok(())
+    }
+
+    fn finish(self, store: &Store) -> Result<()> {
+        let Some(writer) = self.writer else {
+            return Ok(());
+        };
+        match writer.finish() {
+            Ok(info) => store.publish(&self.clip, info, false),
+            Err(error) => {
+                // A failed append can leave a torn suffix. Keep the durable
+                // prefix available immediately if the volume still accepts
+                // writes. Startup will retry any incomplete publication.
+                if let Ok(info) = media::recover(&store.part(&self.clip)?) {
+                    store.publish(&self.clip, info, true)?;
+                }
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -457,10 +487,9 @@ impl Recorder {
     }
     fn close_at(&mut self, next_pts: Option<i64>) -> Result<()> {
         if let Some(mut segment) = self.segment.take() {
-            segment.flush(&self.store, &self.feed, next_pts)?;
-            let info = segment.writer.finish()?;
-            self.store.publish(&segment.clip, info, false)?;
-            self.store.release(&self.config.id);
+            let flushed = segment.flush(&self.store, &self.feed, next_pts);
+            segment.finish(&self.store)?;
+            flushed?;
         }
         self.feed.state.lock().unwrap().recording = false;
         Ok(())
@@ -497,7 +526,9 @@ impl Recorder {
         }
     }
     fn failed(&mut self) {
-        self.segment = None;
+        if let Some(segment) = self.segment.take() {
+            let _ = segment.finish(&self.store);
+        }
         self.store.release(&self.config.id);
         self.reset();
         self.gap("storage");
@@ -620,10 +651,10 @@ impl Recorder {
             return Ok(());
         }
         if stamp.frame.key
-            && self
-                .segment
-                .as_ref()
-                .is_some_and(|s| stamp.frame.pts - s.first >= 30 * 90_000)
+            && self.segment.as_ref().is_some_and(|s| {
+                stamp.frame.pts - s.first >= 30 * 90_000
+                    || s.written + s.bytes as u64 >= s.limit / 2
+            })
         {
             self.close_at(Some(stamp.frame.pts))?;
         }
@@ -632,7 +663,7 @@ impl Recorder {
                 return Ok(());
             }
             let start = self.ring.front().unwrap_or(&stamp);
-            self.segment = Some(Segment::open(&self.store, &self.config.id, start)?);
+            self.segment = Some(Segment::open(&self.config.id, start)?);
             while let Some(old) = self.ring.pop_front() {
                 self.write(old.frame)?;
             }
@@ -688,6 +719,102 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn storage_retry_keeps_synced_fragments_and_creates_no_empty_parts() {
+        use crate::store::Endpoint;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let db = Arc::new(Store::open(dir.path()).unwrap());
+        db.conn()
+            .execute("UPDATE limits SET quota=20000000,reserve=0", [])
+            .unwrap();
+        let c = Camera {
+            id: id(),
+            name: "Synthetic".into(),
+            mode: "continuous".into(),
+            paused: true,
+            zones: vec![],
+            sensitivity: 75,
+            pre: 5,
+            post: 5,
+            priority: 5,
+            days: 0,
+            secret: String::new(),
+        };
+        db.save_camera(&c, &Endpoint::default(), Some(1)).unwrap();
+        let service = Service::new(db.clone());
+        // Obtain a feed without starting a network worker.
+        let saved = db.cameras().unwrap().remove(0);
+        service.start(saved.clone()).await.unwrap();
+        let feed = service.feeds.lock().unwrap()[&c.id].clone();
+        let mut recorder =
+            Recorder::new(c.clone(), db.clone(), feed.clone(), watch::channel(None).1);
+        let frame = |pts| {
+            Event::Frame(Frame {
+                data: vec![1; 600_000].into(),
+                avcc: Bytes::from_static(&[1, 66, 0, 10, 255, 225, 0, 2, 103, 1, 1, 0, 1, 104]),
+                width: 128,
+                height: 96,
+                key: pts == 0,
+                pts,
+            })
+        };
+        let parts = || {
+            fs::read_dir(db.root.join("archive"))
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().extension().unwrap() == "part")
+                .count()
+        };
+        recorder.handle(frame(0)).unwrap();
+        assert_eq!(parts(), 0);
+        recorder.handle(frame(162_000)).unwrap();
+        let written = db.camera_usage().unwrap()[&c.id].1;
+        assert!(written > 600_000);
+        assert!(feed.state.lock().unwrap().recording);
+        assert_eq!(parts(), 1);
+        assert!(recorder.handle(frame(324_000)).is_err());
+        recorder.failed();
+        assert_eq!(parts(), 0);
+        let clips = db.clips(&c.id, 0, i64::MAX).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].size, written);
+        assert_eq!(db.usage().unwrap().2, written);
+        assert_eq!(
+            media::inspect(&db.root.join("archive").join(clips[0].file().unwrap()))
+                .unwrap()
+                .size,
+            written
+        );
+        assert_eq!(feed.state.lock().unwrap().status, "storage");
+        db.conn()
+            .execute("UPDATE clips SET protected=1", [])
+            .unwrap();
+        // Another retry cannot fit even the opening fragment.
+        recorder.retry = Some(Instant::now());
+        recorder.handle(frame(0)).unwrap();
+        assert!(recorder.close().is_err());
+        recorder.failed();
+        assert_eq!(parts(), 0);
+        assert_eq!(db.usage().unwrap().2, written);
+        assert!(!feed.state.lock().unwrap().recording);
+        // Increasing this camera's quota admits the next retry on the same
+        // stream. No credential rewrite or service restart is necessary.
+        db.set_camera_quota(&c.id, 3).unwrap();
+        assert!(db.cameras().unwrap().first() == Some(&saved));
+        recorder.retry = Some(Instant::now());
+        recorder.handle(frame(0)).unwrap();
+        recorder.handle(frame(162_000)).unwrap();
+        assert!(feed.state.lock().unwrap().recording);
+        assert_eq!(feed.state.lock().unwrap().reason, None);
+        recorder.close().unwrap();
+        assert_eq!(parts(), 0);
+        assert_eq!(db.clips(&c.id, 0, i64::MAX).unwrap().len(), 2);
+    }
+
     #[test]
     fn detector_guard_observes_startup_and_requires_sustained_recovery() {
         let start = Instant::now();

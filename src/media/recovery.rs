@@ -172,6 +172,11 @@ fn read_init(file: &mut File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Refuse to rotate a same-size foreign file substituted for an indexed clip.
+pub(crate) fn verify_header(file: &mut File) -> io::Result<()> {
+    read_init(file).map(drop)
+}
+
 fn checksum(file: &mut File, mut n: usize, buf: &mut [u8]) -> io::Result<u32> {
     let mut hash = crc32fast::Hasher::new();
     while n > 0 {

@@ -6,6 +6,7 @@ mod recovery;
 
 pub use mp4::{Sample, fragment, init};
 pub use recovery::snapshot;
+pub(crate) use recovery::verify_header;
 use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags, RenameFlags};
 use std::{
     fs::File,

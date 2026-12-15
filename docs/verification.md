@@ -33,8 +33,8 @@ Tests have yet to cover 72 hours of continuous operation under the target load, 
 
 | Data owner | Change |
 | --- | --- |
-| OpenNVR service on a local volume | SQLite starts with schema version 1 from `src/schema/001.sql.txt`. The service refuses to open an unknown schema version. |
+| OpenNVR service on the NAS and in the test environment | Each instance owns its SQLite database. The service applies migrations 001 and 002 to each new database. When upgrading from version 1, migration 002 adds `cameras.quota` and `cameras.used`, both in bytes. Existing usage comes from `clips`. The service refuses to open an unknown schema version. |
 | Browser and PWA | Both use the API. Neither keeps a local copy of the tables or participates in replication. |
 | Other applications and clients | OpenNVR leaves existing recorder databases unchanged. The project has no external replicas or local Designer database. |
 
-Restoring an instance requires a consistent copy of the entire data directory made while the service is stopped. The device key is required to decrypt connection settings and subscriptions. Keep secrets and backups outside the source tree.
+Before upgrading schema version 1, the service creates a private copy of the index named `index.v1.sqlite` and checks its integrity. The copy contains neither video nor the device key. Restoring an instance requires a consistent copy of the entire data directory made while the service is stopped. The device key is required to decrypt connection settings and subscriptions. Keep secrets and backups outside the source tree.

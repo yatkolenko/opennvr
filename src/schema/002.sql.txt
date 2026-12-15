@@ -1,0 +1,23 @@
+BEGIN IMMEDIATE;
+ALTER TABLE cameras ADD COLUMN quota INTEGER NOT NULL DEFAULT 0
+    CHECK(quota BETWEEN 0 AND 1000000000000000);
+ALTER TABLE cameras ADD COLUMN used INTEGER NOT NULL DEFAULT 0 CHECK(used >= 0);
+CREATE INDEX clips_protected_size ON clips(camera, size) WHERE protected=1;
+UPDATE cameras SET used = (
+    SELECT coalesce(sum(size), 0) FROM clips WHERE camera = cameras.id
+);
+
+-- Make publication and accounting one SQLite transaction. Existing protected
+-- and recovered clips count towards the same limit as ordinary recordings.
+CREATE TRIGGER clips_account_insert AFTER INSERT ON clips BEGIN
+    UPDATE cameras SET used = used + NEW.size WHERE id = NEW.camera;
+END;
+CREATE TRIGGER clips_account_delete AFTER DELETE ON clips BEGIN
+    UPDATE cameras SET used = used - OLD.size WHERE id = OLD.camera;
+END;
+CREATE TRIGGER clips_account_update AFTER UPDATE OF size, camera ON clips BEGIN
+    UPDATE cameras SET used = used - OLD.size WHERE id = OLD.camera;
+    UPDATE cameras SET used = used + NEW.size WHERE id = NEW.camera;
+END;
+PRAGMA user_version=2;
+COMMIT;

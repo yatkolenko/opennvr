@@ -1,4 +1,7 @@
 //! Single local SQLite index. Only generated file names are ever opened.
+mod migration;
+mod retention;
+
 use crate::media;
 use anyhow::{Result, ensure};
 use chacha20poly1305::{
@@ -13,10 +16,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, MutexGuard, atomic::AtomicBool},
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -128,12 +128,12 @@ pub struct Store {
     _lock: File,
     dir: File,
     db: Mutex<Connection>,
-    pending: Mutex<std::collections::HashMap<String, u64>>,
+    pending: Mutex<std::collections::HashMap<String, retention::Pending>>,
     cipher: XChaCha20Poly1305,
     pub clock_ok: AtomicBool,
 }
 
-const SCHEMA: &str = include_str!("schema/001.sql.txt");
+pub const MB: u64 = 1_000_000;
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         // Only a provisioned directory may be used. Never create its parents.
@@ -185,11 +185,7 @@ impl Store {
         }
         let db = Connection::open(db_path)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => db.execute_batch(SCHEMA)?,
-            1 => {}
-            _ => anyhow::bail!("unsupported schema"),
-        }
+        migration::upgrade(&db, &root)?;
         if db.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, u32>(0))? == 0
             && !root.join("setup.token").try_exists()?
         {
@@ -233,7 +229,9 @@ impl Store {
         ensure!(self.ready());
         Ok(fs2::available_space(&self.archive)?)
     }
-    pub fn save_camera(&self, c: &Camera, ep: &Endpoint) -> Result<()> {
+    pub fn save_camera(&self, c: &Camera, ep: &Endpoint, quota_mb: Option<i64>) -> Result<()> {
+        ensure!(quota_mb.is_none_or(|n| (0..=1_000_000_000).contains(&n)));
+        let quota = quota_mb.map(|n| n * MB as i64);
         let secret = id();
         let mut blob = vec![0; 24];
         OsRng.fill_bytes(&mut blob);
@@ -256,7 +254,20 @@ impl Store {
                 r.get(0)
             })
             .optional()?;
-        db.execute("INSERT INTO cameras VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config,secret=excluded.secret,priority=excluded.priority,days=excluded.days",params![c.id,serde_json::to_string(c)?,secret,c.priority,c.days])?;
+        db.execute(
+            "INSERT INTO cameras(id,config,secret,priority,days,quota)
+                VALUES(?1,?2,?3,?4,?5,coalesce(?6,0))
+              ON CONFLICT(id) DO UPDATE SET config=excluded.config,secret=excluded.secret,
+                priority=excluded.priority,days=excluded.days,quota=coalesce(?6,cameras.quota)",
+            params![
+                c.id,
+                serde_json::to_string(c)?,
+                secret,
+                c.priority,
+                c.days,
+                quota
+            ],
+        )?;
         if let Some(old) = old.filter(|s| valid_id(s)) {
             let _ = fs::remove_file(self.root.join("secrets").join(old));
         }
@@ -298,7 +309,11 @@ impl Store {
             .start
             .checked_add(info.duration_ms.try_into()?)
             .ok_or_else(|| anyhow::anyhow!("invalid timestamp"))?;
+        // Replace the in-progress reservation and publish its index row under
+        // the same lock, so another writer can never count a clip twice.
+        let mut pending = self.pending.lock().unwrap();
         self.conn().execute("INSERT INTO clips(id,camera,start,end,size,recovered) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![c.id,c.camera,c.start,end,i64::try_from(info.size)?,recovered])?;
+        pending.remove(&c.camera);
         Ok(())
     }
     fn recover(&self) -> Result<()> {
@@ -443,64 +458,6 @@ impl Store {
         ensure!(self.ready());
         Ok(self.archive.join(format!("{}.part", c.file()?)))
     }
-    pub fn usage(&self) -> Result<(u64, u64, u64)> {
-        Ok(self.conn().query_row(
-            "SELECT quota,reserve,(SELECT coalesce(sum(size),0) FROM clips) FROM limits",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            },
-        )?)
-    }
-    pub fn reserve(&self, cam: &str, total: u64, additional: u64) -> Result<()> {
-        let mut pending = self.pending.lock().unwrap();
-        pending.insert(cam.to_owned(), total);
-        let total = pending.values().sum::<u64>();
-        let (quota, reserve, used) = self.usage()?;
-        if used + total > quota || self.free()? < reserve + additional {
-            self.prune(total, additional)?;
-        }
-        Ok(())
-    }
-    pub fn release(&self, cam: &str) {
-        self.pending.lock().unwrap().remove(cam);
-    }
-    pub fn maintain(&self) -> Result<()> {
-        let pending = self.pending.lock().unwrap();
-        self.prune(pending.values().sum(), 0)
-    }
-    fn prune(&self, total: u64, additional: u64) -> Result<()> {
-        let (quota, reserve, mut used) = self.usage()?;
-        let free = self.free()?;
-        let mut need = (used + total)
-            .saturating_sub(quota)
-            .max((reserve + additional).saturating_sub(free));
-        let db = self.conn();
-        let mut stmt=db.prepare("SELECT c.id,c.camera,c.start,c.end,c.size,c.protected, (? AND a.days>0 AND c.end<?-a.days*86400000) AS expired FROM clips c JOIN cameras a ON a.id=c.camera WHERE c.protected=0 ORDER BY expired DESC,a.priority ASC,c.end ASC LIMIT 512")?;
-        let items = stmt
-            .query_map(params![self.clock_ok.load(Ordering::Relaxed), now()], |r| {
-                Ok((Clip::row(r)?, r.get::<_, bool>(6)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (c, expired) in items {
-            if need == 0 && !expired {
-                break;
-            }
-            let f = self.file(&c)?;
-            fs::remove_file(self.archive.join(c.file()?))?;
-            drop(f);
-            self.dir.sync_all()?;
-            db.execute("DELETE FROM clips WHERE id=?", [&c.id])?;
-            need = need.saturating_sub(c.size);
-            used = used.saturating_sub(c.size);
-        }
-        ensure!(used + total <= quota && self.free()? >= reserve + additional);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -534,6 +491,7 @@ mod tests {
                 url: "rtsp://camera.invalid/stream".into(),
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         (dir, db, c)
@@ -577,43 +535,180 @@ mod tests {
         symlink(dir.path().join("old"), &reopened.archive).unwrap();
         assert!(!reopened.ready());
     }
+    fn camera(db: &Store, template: &Camera, quota_mb: i64) -> Camera {
+        let c = Camera {
+            id: id(),
+            priority: 1,
+            ..template.clone()
+        };
+        db.save_camera(&c, &Endpoint::default(), Some(quota_mb))
+            .unwrap();
+        c
+    }
+
+    fn recording(db: &Store, cam: &Camera, start: i64, size: usize, publish: bool) -> Clip {
+        let mut clip = Clip {
+            id: id(),
+            camera: cam.id.clone(),
+            start,
+            end: start + 100,
+            size: 0,
+            protected: false,
+        };
+        let header = media::init(
+            &[1, 66, 0, 10, 255, 225, 0, 2, 103, 1, 1, 0, 1, 104],
+            128,
+            96,
+        );
+        let data = media::Sample {
+            key: true,
+            pts: 0,
+            duration: 9000,
+            data: vec![1; size].into(),
+        };
+        let part = db.part(&clip).unwrap();
+        let mut writer = media::Writer::create(&part, &header).unwrap();
+        writer.append(&media::fragment(1, 0, &[data])).unwrap();
+        clip.size = part.metadata().unwrap().len();
+        if publish {
+            db.publish(&clip, writer.finish().unwrap(), false).unwrap();
+        }
+        clip
+    }
+
+    fn protect(db: &Store, clip: &Clip) {
+        db.conn()
+            .execute("UPDATE clips SET protected=1 WHERE id=?", [&clip.id])
+            .unwrap();
+    }
+
     #[test]
     fn rotation_respects_protection_and_ignores_foreign_files() {
         let (_dir, db, c) = instance();
-        let clip = |t| Clip {
-            id: id(),
-            camera: c.id.clone(),
-            start: t,
-            end: t + 20,
-            size: 16,
-            protected: false,
-        };
-        let a = clip(now());
-        let b = clip(a.start);
-        for item in [&a, &b] {
-            write_new(&db.archive.join(item.file().unwrap()), &[0; 16]).unwrap();
-            db.publish(
-                item,
-                media::Info {
-                    size: 16,
-                    duration_ms: 20,
-                },
-                false,
-            )
-            .unwrap();
-        }
+        let a = recording(&db, &c, now(), 16, true);
+        let b = recording(&db, &c, a.start, 16, true);
         let other = db.archive.join("other.mp4");
         write_new(&other, b"untouched").unwrap();
+        protect(&db, &a);
         db.conn()
-            .execute("UPDATE clips SET protected=1 WHERE id=?", [&a.id])
-            .unwrap();
-        db.conn()
-            .execute("UPDATE limits SET quota=16,reserve=0", [])
+            .execute("UPDATE limits SET quota=?,reserve=0", [a.size as i64])
             .unwrap();
         db.maintain().unwrap();
         assert!(db.clip(&a.id).unwrap().is_some());
         assert!(db.clip(&b.id).unwrap().is_none());
         assert!(db.reserve(&c.id, 1, 1).is_err());
         assert_eq!(fs::read(other).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn camera_limit_evicts_only_its_oldest_unprotected_clip() {
+        let (_dir, db, first) = instance();
+        assert!(!db.root.join("index.v1.sqlite").exists());
+        assert_eq!(db.camera_usage().unwrap()[&first.id], (0, 0));
+        let other = camera(&db, &first, 0);
+        let neighbor = recording(&db, &other, 10, 900_000, true);
+        let locked = recording(&db, &first, 20, 200_000, true);
+        let oldest = recording(&db, &first, 30, 400_000, true);
+        let recent = recording(&db, &first, 40, 300_000, true);
+        protect(&db, &locked);
+        db.save_camera(&first, &Endpoint::default(), Some(1))
+            .unwrap();
+        db.save_camera(&first, &Endpoint::default(), None).unwrap();
+        let before = locked.size + oldest.size + recent.size;
+        assert_eq!(db.camera_usage().unwrap()[&first.id], (MB, before));
+        // A request larger than the room left by protected clips cannot
+        // succeed. Do not lose recordings to an impossible request.
+        assert!(db.reserve(&first.id, 900_000, 900_000).is_err());
+        assert!(db.reserve(&first.id, MB + 1, MB + 1).is_err());
+        assert_eq!(db.usage().unwrap().2, before + neighbor.size);
+        db.reserve(&first.id, 200_000, 200_000).unwrap();
+        assert!(db.clip(&oldest.id).unwrap().is_none());
+        assert!(db.file(&neighbor).is_ok());
+        assert!(db.file(&locked).is_ok());
+        assert!(db.file(&recent).is_ok());
+        assert_eq!(
+            db.camera_usage().unwrap()[&first.id].1,
+            locked.size + recent.size
+        );
+        db.committed(&first.id);
+        assert_eq!(
+            db.camera_usage().unwrap()[&first.id].1,
+            locked.size + recent.size + 200_000
+        );
+        db.release(&first.id);
+        db.save_camera(&first, &Endpoint::default(), Some(0))
+            .unwrap();
+        db.reserve(&first.id, 2 * MB, 2 * MB).unwrap();
+        assert_eq!(db.camera_usage().unwrap()[&first.id].0, 0);
+        assert!(db.file(&recent).is_ok());
+    }
+
+    #[test]
+    fn recovered_clips_are_accounted_once_and_paused_cameras_rotate() {
+        let (dir, db, c) = instance();
+        let a = recording(&db, &c, 12, 550_000, true);
+        let b = recording(&db, &c, 13, 560_000, false);
+        db.save_camera(&c, &Endpoint::default(), Some(1)).unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let reopened = Store::open(dir.path()).unwrap();
+            assert_eq!(
+                reopened.camera_usage().unwrap()[&c.id],
+                (MB, a.size + b.size)
+            );
+            assert!(reopened.file(&b).is_ok());
+            assert!(!reopened.part(&b).unwrap().exists());
+        }
+        let reopened = Store::open(dir.path()).unwrap();
+        reopened.maintain().unwrap();
+        assert!(reopened.clip(&a.id).unwrap().is_none());
+        assert_eq!(reopened.usage().unwrap().2, b.size);
+        assert!(reopened.file(&b).is_ok());
+    }
+
+    #[test]
+    fn camera_rotation_leaves_links_and_same_size_substitutions_alone() {
+        let (_dir, db, c) = instance();
+        let a = recording(&db, &c, 1, 350_000, true);
+        let b = recording(&db, &c, 2, 350_000, true);
+        let d = recording(&db, &c, 3, 350_000, true);
+        let file = |clip: &Clip| db.archive.join(clip.file().unwrap());
+        let target = db.archive.join("external");
+        fs::rename(file(&a), &target).unwrap();
+        symlink(&target, file(&a)).unwrap();
+        fs::hard_link(file(&b), db.archive.join("copy")).unwrap();
+        let foreign = vec![6; d.size as usize];
+        fs::write(file(&d), &foreign).unwrap();
+        db.save_camera(&c, &Endpoint::default(), Some(1)).unwrap();
+        db.maintain_camera(&c.id).unwrap();
+        assert!(db.reserve(&c.id, 1, 1).is_err());
+        assert!(file(&a).is_symlink());
+        assert!(target.exists());
+        assert_eq!(file(&b).metadata().unwrap().nlink(), 2);
+        assert_eq!(fs::read(file(&d)).unwrap(), foreign);
+    }
+
+    #[test]
+    fn protected_overage_does_not_block_another_camera_or_consume_its_quota() {
+        let (_dir, db, c) = instance();
+        let other = camera(&db, &c, 2);
+        let a = recording(&db, &c, 10, 1_100_000, true);
+        protect(&db, &a);
+        db.save_camera(&c, &Endpoint::default(), Some(1)).unwrap();
+        db.maintain().unwrap();
+        assert!(db.reserve(&c.id, 100, 100).is_err());
+        db.reserve(&other.id, 5000, 5000).unwrap();
+        db.committed(&other.id);
+        db.conn()
+            .execute(
+                "UPDATE limits SET quota=?,reserve=0",
+                [(a.size + 5000) as i64],
+            )
+            .unwrap();
+        assert!(db.reserve(&other.id, 5001, 1).is_err());
+        assert_eq!(db.usage().unwrap().2, a.size + 5000);
+        db.release(&other.id);
+        assert_eq!(db.usage().unwrap().2, a.size);
+        assert!(db.file(&a).is_ok());
     }
 }
