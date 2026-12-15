@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the actual service against loopback RTSP. Never targets a running NAS."""
+from concurrent.futures import ThreadPoolExecutor
 import http.cookiejar
 import json
 import os
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess as sp
 import sys
 import tempfile
+from threading import Barrier
 import time
 import urllib.error
 import urllib.request
@@ -43,15 +45,18 @@ class TestServer:
         self.process = None
         self.owner = dict(name="owner", password=secrets.token_urlsafe(24))
 
-    def start(self, secure=False):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            addr = "127.0.0.1:" + str(sock.getsockname()[1])
-        self.origin = "http://" + addr
+    def connect(self, origin):
+        self.origin = origin
         self.jar = http.cookiejar.CookieJar()
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                                  urllib.request.HTTPCookieProcessor(self.jar))
         self.csrf = ""
+
+    def start(self, secure=False):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = "127.0.0.1:" + str(sock.getsockname()[1])
+        self.connect("http://" + addr)
         self.process = sp.Popen([BINARY], env={**os.environ, "OPENNVR_DATA": str(self.data),
                                               "OPENNVR_BIND": addr, "OPENNVR_SECURE": "1" if secure else "0"})
         if not self.data.exists():
@@ -79,13 +84,14 @@ class TestServer:
                 assert self.process.returncode == 0
 
     def request(self, path, body=None, code=200, **headers):
+        expected = (code,) if isinstance(code, int) else code
         if body is not None:
             headers = {"Content-Type": "application/json", "X-CSRF": self.csrf, **headers}
             body = json.dumps(body).encode()
         req = urllib.request.Request(self.origin + "/api/" + path, body, headers)
         try:
             with self.client.open(req, timeout=20) as reply:
-                assert reply.status == code
+                assert reply.status in expected
                 if reply.headers.get_content_type() != "application/json":
                     return reply.read()
                 result = json.load(reply)
@@ -93,13 +99,79 @@ class TestServer:
                     self.csrf = result["csrf"]
                 return result
         except urllib.error.HTTPError as error:
-            assert error.code == code, (path.split("?")[0], error.code, code)
-        return None
+            assert error.code in expected, (path.split("?")[0], error.code, code)
+            return error.code
+
+
+def password_change(server):
+    def browser():
+        client = TestServer(server.data)
+        client.connect(server.origin)
+        return client.request
+
+    owner = server.request
+    previous, racing, viewer, fresh = (browser() for _ in range(4))
+    account = dict(name="observer", password=secrets.token_urlsafe(24))
+    owner("users", dict(account, cameras=[]))
+    viewer("login", account)
+    previous("login", server.owner)
+    original = owner("session")
+    change = dict(current_password=server.owner["password"], new_password=secrets.token_urlsafe(24))
+    fresh("password", change, 401)
+    owner("password", change, 403, **{"X-CSRF": "invalid"})
+    owner("password", dict(change, name=account["name"]), 422)
+    for length in (11, 129):
+        owner("password", dict(change, new_password="x" * length), 400)
+    wrong = dict(change, current_password=secrets.token_urlsafe(24))
+    owner("password", wrong, 403)
+    assert previous("session")["user"] == original["user"]
+
+    # A simultaneous login may finish before the change or see the new hash.
+    # In either case it cannot leave a usable session for the old password.
+    start = Barrier(2, timeout=10)
+
+    def concurrent_login():
+        start.wait()
+        racing("login", server.owner, (200, 403))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        login = pool.submit(concurrent_login)
+        start.wait()
+        assert owner("password", change) == {}
+        login.result()
+
+    assert owner("session") == original
+    previous("system", code=401)
+    racing("system", code=401)
+    fresh("login", server.owner, 403)
+    server.owner["password"] = change["new_password"]
+    assert fresh("login", server.owner)["user"] == original["user"]
+
+    # A different account keeps its session and can change only its own secret.
+    assert viewer("session")["user"]["name"] == account["name"]
+    replacement = dict(current_password=account["password"], new_password=secrets.token_urlsafe(24))
+    viewer("password", dict(replacement, name=server.owner["name"]), 422)
+    assert viewer("password", replacement) == {}
+    viewer("system", code=403)
+    previous("login", account, 403)
+    previous("login", dict(account, password=replacement["new_password"]))
+    assert owner("session") == original
+
+    # Password verification shares the login rate limiter. The first crash
+    # test below restarts this disposable server and checks the new login.
+    for _ in range(16):
+        if owner("password", wrong, (403, 429)) == 429:
+            break
+    else:
+        raise AssertionError("password attempts were not limited")
+    previous("login", server.owner, 429)
+    assert owner("session") == original
 
 
 def run(root, server, port):
     s = server.request
     server.start()
+    password_change(server)
     s("system", {"quota_mb": 80, "reserve_mb": 1}, 403, **{"X-CSRF": "invalid"})
     s("system", {"quota_mb": 80, "reserve_mb": 1})
     camera = dict(name="Counter", mode="continuous", zones=[], sensitivity=100, pre=5,

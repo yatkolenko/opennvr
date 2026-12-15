@@ -151,6 +151,23 @@ async fn hash(password: String) -> Api<String> {
     .map_err(internal)?
 }
 
+async fn verify(password: String, digest: String) -> Api<()> {
+    let verified = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&digest).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await
+    .map_err(internal)?;
+    if verified {
+        Ok(())
+    } else {
+        Err(Code::FORBIDDEN)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
@@ -219,18 +236,7 @@ async fn login(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
         let _ = hash(data.password).await;
         return Err(Code::FORBIDDEN);
     };
-    let verified = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&digest).is_ok_and(|hash| {
-            Argon2::default()
-                .verify_password(data.password.as_bytes(), &hash)
-                .is_ok()
-        })
-    })
-    .await
-    .map_err(internal)?;
-    if !verified {
-        return Err(Code::FORBIDDEN);
-    }
+    verify(data.password, digest).await?;
     issue(
         &a,
         data.name,
@@ -275,6 +281,72 @@ async fn logout(State(a): State<App>, h: HeaderMap) -> Api<Response> {
     )
         .into_response())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangePassword {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(data): Json<ChangePassword>,
+) -> Api {
+    let session = a.edit(&h, false)?;
+    let sid = cookie(&h).ok_or(Code::UNAUTHORIZED)?;
+    require(password_ok(&data.new_password))?;
+    a.limit()?;
+    let _permit = a
+        .hashing
+        .try_acquire()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    // Login holds this same lock from reading the digest through issuing a
+    // cookie. Any login with the old password must finish before revocation.
+    let _lock = a.edit.lock().await;
+    a.auth(&h)?;
+    let digest: String = a
+        .svc
+        .store
+        .conn()
+        .query_row(
+            "SELECT hash FROM users WHERE name=?",
+            [&session.name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or(Code::UNAUTHORIZED)?;
+    verify(data.current_password, digest.clone()).await?;
+    let replacement = hash(data.new_password).await?;
+    {
+        let db = a.svc.store.conn();
+        let mut sessions = a.sessions.lock().unwrap();
+        // Logout and expiration can occur while Argon2 runs. Check validity
+        // again and keep the session table locked across commit + revocation.
+        if !sessions.get(sid).is_some_and(|s| {
+            s.expires > Instant::now() && s.name == session.name && s.csrf == session.csrf
+        }) {
+            return Err(Code::UNAUTHORIZED);
+        }
+        let changed = db
+            .execute(
+                "UPDATE users SET hash=? WHERE name=? AND hash=?",
+                params![replacement, session.name, digest],
+            )
+            .map_err(internal)?;
+        if changed != 1 {
+            return Err(Code::UNAUTHORIZED);
+        }
+        sessions.retain(|id, s| id == sid || s.name != session.name);
+    }
+    if let Some(push) = &a.push {
+        push.revoke(&session.name);
+    }
+    ok()
+}
+
 async fn users(State(a): State<App>, h: HeaderMap) -> Api {
     if !a.auth(&h)?.admin {
         return Err(Code::FORBIDDEN);
@@ -765,6 +837,7 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
         .route("/api/setup", post(setup))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
+        .route("/api/password", post(change_password))
         .route("/api/users", get(users).post(viewer))
         .route("/api/users/remove", post(remove_user))
         .route("/api/cameras", get(cameras).post(update_camera))
