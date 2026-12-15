@@ -68,4 +68,4 @@ If you enabled the optional decoder, also run `python3 tests/hevc.py` against th
 
 The system test creates an isolated directory and a loopback video source. It kills only the test process and decodes each recovered file. It leaves the host network, power supply and cameras undisturbed. The first Rust build fetches dependencies. Once Cargo has cached them, you can build with `CARGO_NET_OFFLINE=true`.
 
-[Architecture](docs/plan.md) · [Failure scenarios](docs/reliability.md) · [Interface](docs/interface.md) · [Security and publication](SECURITY.md)
+[Architecture](docs/plan.md) · [Failure scenarios](docs/reliability.md) · [Interface](docs/interface.md) · [Security and publication](SECURITY.md) · [Contributing](CONTRIBUTING.md)
