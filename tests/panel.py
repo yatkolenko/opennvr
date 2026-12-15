@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Run the browser against a new OpenNVR instance and a synthetic RTSP counter.
+
+Build the binary and install the Python Playwright package first. A local Chrome
+installation is used with a temporary profile. Set OPENNVR_BROWSER=chromium
+for Playwright's own browser. FFmpeg with libx264 must be on PATH.
+"""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from playwright.sync_api import sync_playwright
+
+
+@contextmanager
+def process(args, **kwargs):
+    child = subprocess.Popen(args, **kwargs)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+
+
+def exercise(page, root, port, source):
+    def wait(expression, timeout=30):
+        # wait_for_function uses eval, which the panel's CSP disallows.
+        until = time.monotonic() + timeout
+        while not page.evaluate(expression):
+            assert time.monotonic() < until, expression
+            page.wait_for_timeout(200)
+
+    def layout(width, height):
+        page.set_viewport_size(dict(width=width, height=height))
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert page.evaluate("""[...document.querySelectorAll('nav button')].every(button =>
+            button.clientWidth >= 44 && button.clientHeight >= 44)""")
+
+    errors = []
+    page.on("pageerror", lambda e: errors.append(type(e).__name__))
+    page.goto(f"http://127.0.0.1:{port}/")
+    page.fill("[autocomplete=one-time-code]", (root / "setup.token").read_text().strip())
+    page.fill("input[name=name]", "owner")
+    password = secrets.token_urlsafe(24)
+    page.fill("input[name=password]", password)
+    page.click("button[type=submit]")
+    page.click('button:has-text("Добавить камеру")')
+    page.locator("dialog input[type=text]").first.fill("Test stream")
+    page.locator("dialog input[type=url]").first.fill(f"rtsp://127.0.0.1:{source}/stream")
+    page.select_option("dialog select", "continuous")
+    page.click("dialog button[type=submit]")
+    page.wait_for_selector("video")
+    wait('document.querySelector("video")?.currentTime > 2')
+    wait('document.querySelector(".badge")?.innerText === "Эфир"')
+    assert "Загрузка камер" not in page.locator("body").inner_text()
+    for dimensions in [(320, 640), (390, 844), (844, 390), (1360, 820)]:
+        layout(*dimensions)
+
+    (root / "mode").write_text("down")
+    wait('document.querySelector(".badge")?.innerText === "Нет связи с камерой"')
+    (root / "mode").write_text("live")
+    wait('document.querySelector(".badge")?.innerText === "Эфир"', timeout=60)
+    wait('document.querySelector("video")?.currentTime > 1')
+    page.click("#tab-archive")
+    page.locator(".clips .list-row").first.click()
+    wait('document.querySelector("video").currentTime > 0.4')
+    page.select_option('select[aria-label="Скорость"]', "10")
+    wait('document.querySelector("video").playbackRate === 10')
+    page.click('button:has-text("Защитить")')
+    page.wait_for_selector('button:has-text("Снять защиту")')
+    page.select_option('select[aria-label="Масштаб шкалы"]', "detail")
+    layout(390, 844)
+    layout(1360, 820)
+    page.click("#tab-system")
+    page.click('button[title^="Настроить"]')
+    page.click('summary:has-text("Зоны")')
+    page.wait_for_selector('dialog small:has-text("Кадр")')
+    for x, y in [(15, 10), (250, 45), (35, 195)]:
+        page.locator("canvas.zone").click(position=dict(x=x, y=y))
+    page.click('button:has-text("Завершить зону")')
+    page.click('button:has-text("Проверить движение")')
+    page.wait_for_selector('small:has-text("изменилось")')
+    page.click("dialog button[type=submit]")
+    page.wait_for_selector("dialog", state="detached")
+    page.click('button:has-text("Выйти")')
+    page.wait_for_selector("input[name=name]")
+    page.fill("input[name=name]", "owner")
+    page.fill("input[name=password]", password)
+    page.click("button[type=submit]")
+    page.wait_for_selector("#tab-live")
+    page.click("#tab-live")
+    wait('document.querySelector("video")?.currentTime > 0.5')
+    wait("!!navigator.serviceWorker.controller")
+    # Only the disposable Playwright context loses connectivity.
+    page.context.set_offline(True)
+    page.reload()
+    page.wait_for_selector('h2:has-text("Сервер недоступен")')
+    page.context.set_offline(False)
+    page.wait_for_selector("video")
+    wait('document.querySelector("video")?.currentTime > 0.5')
+    assert not errors, errors
+
+
+def main():
+    binary = Path(os.environ.get("OPENNVR_TEST_BINARY", "target/debug/opennvr")).resolve()
+    fixture = Path(__file__).with_name("rtsp_fixture.py")
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        with socket.socket() as test:
+            test.bind(("127.0.0.1", 0))
+            port = test.getsockname()[1]
+        env = dict(os.environ, OPENNVR_BIND=f"127.0.0.1:{port}",
+                   OPENNVR_DATA=temp, OPENNVR_SECURE="0")
+        args = [sys.executable, fixture, "--port", "0", "--control", root / "mode"]
+        with process(args, stdout=subprocess.PIPE) as stream:
+            source = int(stream.stdout.readline())
+            with process([binary], env=env) as server, sync_playwright() as pw:
+                browser = pw.chromium.launch(channel=os.getenv("OPENNVR_BROWSER", "chrome"))
+                try:
+                    until = time.monotonic() + 15
+                    while not (root / "setup.token").exists():
+                        assert server.poll() is None and time.monotonic() < until
+                        time.sleep(0.1)
+                    exercise(browser.new_page(), root, port, source)
+                finally:
+                    browser.close()
+    print("Panel, live recovery, archive, zones, login and offline shell passed")
+
+
+if __name__ == "__main__":
+    main()
