@@ -18,6 +18,13 @@ python3 scripts/check-public.py --history --file dist/NOTICE.txt \
   --file target/x86_64-unknown-linux-musl/release/opennvr
 ```
 
+The default package accepts H.264. For H.265, build the [decoder libraries](hevc/README.md), set `OPENNVR_HEVC_DIR` to the `linux` directory and use these two commands in place of the compilation and license notice commands above.
+
+```sh
+packaging/cross.sh --features hevc
+python3 packaging/notices.py --hevc-dir "$OPENNVR_HEVC_DIR" --output dist/NOTICE.txt
+```
+
 Increment the build number for every update. The build script checks the architecture, verifies that the executable has no dynamic loader, generates icons from `ui/icon.svg`, packages the files on the allowlist and prints the SHA-256 checksum. Before distribution, inspect both archives and check the binary for local paths.
 
 ```sh

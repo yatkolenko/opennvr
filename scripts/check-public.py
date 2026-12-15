@@ -16,7 +16,7 @@ patterns = [
     rb"\b[a-z0-9-]+\.(?:synology\.me|quickconnect\.to|local|lan)\b",
     rb"rtsp[s]?://(?!127\.0\.0\.1[:/]|localhost[:/]|\[::1\]|example\.(?:org|com)|[\w.-]+\.invalid)[^\s\"'{}<>]+",
     rb"-----BEGIN (?:\w+ )?PRIVATE KEY-----",
-    rb"/(?-i:Users|home)/[a-z][\w-]+/",
+    rb"/(?-i:Users|home)/[a-z][\w-]+/|/(?:private/tmp|var/folders)/[\w.-]+/",
     rb"(?i)\.(?:vhenc|sqlite3?|pem|der|key|mp4|spk|pcap|jpe?g|png)$",
 ]
 blocked = [re.compile(p, re.I) for p in patterns]

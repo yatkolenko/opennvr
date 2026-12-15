@@ -23,7 +23,7 @@ The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture
 
 SIGKILL leaves the kernel and disk cache running. Measuring data loss during a power failure requires a separate test system with a disposable volume. Deleting a test row from the index reproduces the on-disk state after a file rename. This test does not measure the actual time window between the rename and the index update.
 
-Tests have yet to cover 72 hours of continuous operation under the target load, a prolonged network outage, importing recordings from camera memory cards, migrating an existing archive and rebooting DSM on physical hardware. For each device, verify the H.264 profile, keyframe frequency, simultaneous session count, motion detection and pre-recording. This version does not record H.265 or audio tracks.
+Tests have yet to cover 72 hours of continuous operation under the target load, a prolonged network outage, importing recordings from camera memory cards, migrating an existing archive and rebooting DSM on physical hardware. For each device, verify the codec profile, keyframe frequency, simultaneous session count, motion detection and pre-recording. H.265 support requires a build with `--features hevc`. This version does not record audio tracks.
 
 ## Data ownership and migration scope
 

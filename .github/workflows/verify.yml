@@ -24,7 +24,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core nasm clang
           python3 -m pip install resvg-py==0.1.6 playwright==1.60.0
       - name: Build and verify without cameras
         run: |
@@ -38,3 +38,11 @@ jobs:
           python3 tests/reserve.py
           python3 tests/panel.py
           python3 packaging/test_package.py -v
+      - name: Verify the optional HEVC decoder and recording path
+        run: |
+          packaging/hevc/build.sh native "$RUNNER_TEMP/hevc"
+          export OPENNVR_HEVC_DIR="$RUNNER_TEMP/hevc/native"
+          cargo clippy --locked --features hevc --all-targets -- -D warnings
+          cargo build --locked --features hevc
+          cargo test --locked --offline --features hevc -- --include-ignored
+          python3 tests/hevc.py

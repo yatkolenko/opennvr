@@ -5,4 +5,6 @@ case "$*" in
     -v|--version) exec zig cc --version ;;
     --vsn|-V|-\?|'' ) exit 1 ;;
 esac
-exec zig cc -target x86_64-linux-musl -mcpu=baseline "-ffile-prefix-map=$HOME=/builder" "-ffile-prefix-map=$PWD=/ffbuild" "$@"
+# The extracted FFmpeg source and the Linux output are sibling directories.
+exec zig cc -target x86_64-linux-musl -mcpu=baseline \
+    "-ffile-prefix-map=$HOME=/builder" "-ffile-prefix-map=${PWD%/*}=/ffbuild" "$@"
