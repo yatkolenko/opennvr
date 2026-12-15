@@ -743,7 +743,10 @@ async fn push_update(
 }
 pub fn router(svc: Arc<Service>, secure: bool) -> Router {
     let cookie = if secure {
-        "Path=/opennvr/; HttpOnly; Secure; SameSite=Strict"
+        // Login, setup and logout are siblings under api/. Let the browser
+        // derive the path from the external URL, before proxy rewriting.
+        // This scopes cookies to /api or /opennvr/api, never the DSM root.
+        "HttpOnly; Secure; SameSite=Strict"
     } else {
         "Path=/; HttpOnly; SameSite=Strict"
     };

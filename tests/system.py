@@ -43,16 +43,17 @@ class TestServer:
         self.process = None
         self.owner = dict(name="owner", password=secrets.token_urlsafe(24))
 
-    def start(self):
+    def start(self, secure=False):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             addr = "127.0.0.1:" + str(sock.getsockname()[1])
         self.origin = "http://" + addr
+        self.jar = http.cookiejar.CookieJar()
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                                                 urllib.request.HTTPCookieProcessor(self.jar))
         self.csrf = ""
         self.process = sp.Popen([BINARY], env={**os.environ, "OPENNVR_DATA": str(self.data),
-                                              "OPENNVR_BIND": addr, "OPENNVR_SECURE": "0"})
+                                              "OPENNVR_BIND": addr, "OPENNVR_SECURE": "1" if secure else "0"})
         if not self.data.exists():
             time.sleep(1)
             assert not self.data.exists()
@@ -188,6 +189,28 @@ def run(root, server, port):
     files = list(media.glob("*.mp4"))
     assert len(files) == len(clips)
     print("verified clips:", len(files), "decoded frames:", sum(map(decode, files)))
+    # Test the actual login response with the two browser-visible paths. The
+    # cookie jar evaluates synthetic URLs locally without contacting a proxy.
+    server.start(secure=True)
+    with server.client.open(urllib.request.Request(
+            server.origin + "/api/login", json.dumps(server.owner).encode(),
+            {"Content-Type": "application/json"}), timeout=20) as response:
+        assert response.status == 200
+        for mount in ("/", "/opennvr/"):
+            jar = http.cookiejar.CookieJar()
+            origin = "https://recorder.invalid"
+            jar.extract_cookies(response, urllib.request.Request(origin + mount + "api/login"))
+            cookie, = list(jar)
+            assert cookie.secure and cookie.path == mount + "api"
+            assert cookie.has_nonstandard_attr("HttpOnly")
+            for url, expected in ((origin + mount + "api/cameras", True),
+                                  (origin + "/webapi", False),
+                                  (origin + mount + "app.js", False),
+                                  ("http://recorder.invalid" + mount + "api/session", False)):
+                request = urllib.request.Request(url)
+                jar.add_cookie_header(request)
+                assert request.has_header("Cookie") == expected
+    server.stop()
 
 
 if __name__ == "__main__":

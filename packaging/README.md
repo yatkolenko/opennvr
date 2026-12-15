@@ -45,6 +45,12 @@ Review the H.264 licensing terms separately before distributing a binary package
 
 The package uses a [dedicated account](https://help.synology.com/developer-guide/privilege/preface.html) and an [nginx rule for DSM](https://help.synology.com/developer-guide/resource_acquisition/web_config.html). The service listens only on `127.0.0.1:19864`. DSM blocks plain HTTP access to the application. You can use OpenNVR without exposing the DSM management interface to the internet.
 
+## Use a dedicated HTTPS address
+
+To access OpenNVR without specifying the DSM port, configure a reverse proxy to forward the root of a dedicated HTTPS site to `http://127.0.0.1:19864`. Use a valid certificate and keep the internal port closed to external networks. Record the rule’s previous destination before switching. After the change, verify that you can sign in, watch live video and play an archived clip. The DSM path `/opennvr/` remains available.
+
+The browser restricts session cookies to the API path for the address you used to sign in. That path is `/api` at the site root and `/opennvr/api` on DSM. Sign in separately at each address.
+
 ## Upgrades and rollbacks
 
 OpenNVR stores settings, keys and recordings in `instance` under the [persistent package directory](https://help.synology.com/developer-guide/integrate_dsm/fhs.html) `SYNOPKG_PKGVAR`. The upgrade and uninstall scripts leave these files in place. If the volume is unavailable, the supervisor checks again after five seconds. It waits the same interval before restarting a failed recorder process.
