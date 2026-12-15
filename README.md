@@ -6,7 +6,7 @@ OpenNVR records H.264 and H.265 video from RTSP cameras to local storage. A Rust
 
 ![Desktop live view with four synthetic cameras](docs/demo/panel.png)
 
-The demo uses generated illustrations. [See the mobile layout](docs/demo/mobile.png).
+The [mobile preview](docs/demo/mobile.png) and the desktop preview use synthetic scenes and English labels. The installed dashboard is in Russian. [Render the previews locally](scripts/demo.py).
 
 ## Run locally
 

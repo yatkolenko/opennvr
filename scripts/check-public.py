@@ -20,8 +20,16 @@ patterns = [
     rb"(?i)\.(?:vhenc|sqlite3?|pem|der|key|mp4|spk|pcap|jpe?g|png)$",
 ]
 blocked = [re.compile(p, re.I) for p in patterns]
-# Only these manually reviewed synthetic UI captures are publishable.
-demo = {'panel.png': 'a50eaa49b5d32aa1d6e58b58322d855c33f4a8d23f9c49635ee4069d24695762', 'mobile.png': '78c7dfd046dc9dabc1599bf1ded67e46a3ceb68d1117aac71186d07d0d95e062'}
+# Only the current, manually reviewed synthetic captures may enter the index.
+demo = {
+    "panel.png": "820983a510f4d5970c7ba93de83fa62cc736776eb0e38086998b94cca207cb66",
+    "mobile.png": "59948ccfbcd58201434fc775dd254fc47a9c95dd75e6303ad1b7c9b3c6e467db",
+}
+# The original Russian previews remain in older commits.
+previous_demo = {
+    "panel.png": "a50eaa49b5d32aa1d6e58b58322d855c33f4a8d23f9c49635ee4069d24695762",
+    "mobile.png": "78c7dfd046dc9dabc1599bf1ded67e46a3ceb68d1117aac71186d07d0d95e062",
+}
 errors = 0
 
 
@@ -51,15 +59,18 @@ if args.history:
         else:
             if git("cat-file", "-t", sha).strip() == b"tree":
                 for path in git("ls-tree", "-z", "--name-only", sha).split(b"\0"):
-                    if path.decode() in demo:
-                        if hashlib.sha256(git("show", sha + b":" + path)).hexdigest() != demo[path.decode()]:
+                    name = path.decode()
+                    if name in demo:
+                        digest = hashlib.sha256(git("show", sha + b":" + path)).hexdigest()
+                        if digest not in (demo[name], previous_demo[name]):
                             sys.exit("Unreviewed screenshot in history")
                     else:
                         check("history path", path, True)
 for path in git("ls-files", "-z").split(b"\0"):
     if path:
-        if path.decode().startswith("docs/demo/") and pathlib.Path(path.decode()).name in demo:
-            if hashlib.sha256(git("show", b":" + path)).hexdigest() != demo[pathlib.Path(path.decode()).name]:
+        item = pathlib.PurePosixPath(path.decode())
+        if item.parent == pathlib.PurePosixPath("docs/demo") and item.name in demo:
+            if hashlib.sha256(git("show", b":" + path)).hexdigest() != demo[item.name]:
                 sys.exit("Unreviewed screenshot")
         else:
             check("index path", path, True)
