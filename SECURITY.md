@@ -1,0 +1,18 @@
+# Data handling and publication
+
+Only synthetic configurations, videos and interface screenshots belong in the source tree. Use a local generator and fictional names for demos. Never publish actual addresses, location data, camera names, zone boundaries, user accounts, exported files, video frames, signing keys or push subscriptions. Keep even encrypted backups outside the repository.
+
+## Implementation requirements
+
+- Store instance settings, secrets and media separately. Generate keys on the device during installation. Restrict access to the dedicated service account using filesystem permissions. Support restoring keys from a separate backup and starting automatically after a power failure.
+- Reference each secret by ID in the configuration. Keep connection credentials out of process arguments, browser URLs, traces, metrics, error snapshots and API responses. Log only approved fields and local identifiers.
+- The installer must never create a shared account with a known password. Provide initial owner setup, local sign-in, time-limited sessions, authorization for each resource and protection for requests that change data.
+- Import only allowed fields. Never run commands, follow action URLs, apply arbitrary flags or invoke handlers from imported profiles. Reject paths that escape the archive directory and prevent file overwrites through links.
+- Keep photos and links containing access keys out of notifications. Verify access to the event when the web app opens.
+
+## Before publishing
+
+1. Inspect the file list, including hidden files and media. Review Git history and the contents of the SPK package. Build releases from an explicit list of source files in a clean checkout.
+2. Run a secret scanner before the first commit, in CI and before each release. Add checks for private addresses, device names and connection strings. Review build logs separately. Do not rely solely on `.gitignore` or [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection).
+3. Confirm that the tests run without real cameras. Review the licenses for the code, icons, fonts and multimedia dependencies before publication.
+4. If a secret enters Git history, stop publication, revoke or rotate the secret and scan the entire history again.

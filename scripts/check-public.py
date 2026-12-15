@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Reject deployment data in the index, commits or release text. Never print matches."""
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--history", action="store_true")
+parser.add_argument("--file", type=pathlib.Path, action="append", default=[])
+args = parser.parse_args()
+patterns = [
+    rb"(?<![.\d])(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)\.(?:\d{1,3}\.)?\d{1,3}\.\d{1,3}(?![.\d])",
+    rb"\b[a-z0-9-]+\.(?:synology\.me|quickconnect\.to|local|lan)\b",
+    rb"rtsp[s]?://(?!127\.0\.0\.1[:/]|localhost[:/]|\[::1\]|example\.(?:org|com)|[\w.-]+\.invalid)[^\s\"'{}<>]+",
+    rb"-----BEGIN (?:\w+ )?PRIVATE KEY-----",
+    rb"/(?:Users|home)/[a-z][\w-]+/",
+    rb"(?i)\.(?:vhenc|sqlite3?|pem|der|key|mp4|spk|pcap|jpe?g|png)$",
+]
+blocked = [re.compile(p, re.I) for p in patterns]
+errors = 0
+
+
+def check(label, content, filename=False):
+    global errors
+    for i, pattern in enumerate(blocked if filename else blocked[:-1]):
+        if pattern.search(content):
+            errors += 1
+            print(f"{label}: possible private data (rule {i + 1})", file=sys.stderr)
+
+
+def git(*cmd):
+    return subprocess.check_output(["git", *cmd])
+
+
+if args.history:
+    for sha in git("rev-list", "--all").splitlines():
+        content = git("show", "-s", "--format=%an %ae %cn %ce %B", sha)
+        check("metadata", content)
+        for email in git("show", "-s", "--format=%ae %ce", sha).split():
+            if not email.endswith((b"@users.noreply.github.com", b"@github.com")):
+                sys.exit("Review commit email privacy before publishing")
+    refs = {line.split(b" ", 1)[0] for line in git("rev-list", "--objects", "--all").splitlines()}
+    for sha in refs:
+        if git("cat-file", "-t", sha).strip() == b"blob":
+            check(sha[:8].decode(), git("cat-file", "blob", sha))
+        else:
+            if git("cat-file", "-t", sha).strip() == b"tree":
+                for path in git("ls-tree", "-z", "--name-only", sha).split(b"\0"):
+                    check("history path", path, True)
+for path in git("ls-files", "-z").split(b"\0"):
+    if path:
+        check("index path", path, True)
+        check("index " + path.decode(), git("show", b":" + path))
+for item in args.file:
+    check("external artifact", item.read_bytes())
+sys.exit(bool(errors))
