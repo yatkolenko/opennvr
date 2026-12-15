@@ -35,6 +35,8 @@ errors = 0
 
 def check(label, content, filename=False):
     global errors
+    if filename and content.rsplit(b"/", 1)[-1].lower() == b"agents.md":
+        sys.exit(f"{label}: local agent instructions cannot be published")
     for i, pattern in enumerate(blocked if filename else blocked[:-1]):
         if pattern.search(content):
             errors += 1
