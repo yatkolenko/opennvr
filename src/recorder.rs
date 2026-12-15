@@ -86,6 +86,30 @@ impl Service {
             w.stop().await;
         }
     }
+    // All cameras share a single WAL commit. A slow sync must never tie up
+    // a camera thread just to persist the last observed frame timestamp.
+    pub async fn heartbeats(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let latest: Vec<_> = self
+                .feeds
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(id, feed)| {
+                    let at = feed.state.lock().unwrap().last_frame?;
+                    Some((id.clone(), at))
+                })
+                .collect();
+            let store = self.store.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || store.heartbeat(&latest)).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("opennvr: could not persist frame timestamps");
+            }
+        }
+    }
     pub async fn start(&self, c: Camera) -> Result<()> {
         let mut workers = self.workers.lock().await;
         let ep = self.store.endpoint(&c)?;
@@ -391,7 +415,6 @@ struct Recorder {
     since: Instant,
     anchor: Option<(i64, i64)>,
     retry: Option<Instant>,
-    last_heartbeat: Option<Instant>,
 }
 impl Recorder {
     fn new(
@@ -415,7 +438,6 @@ impl Recorder {
             since: Instant::now(),
             anchor: None,
             retry: None,
-            last_heartbeat: None,
         }
     }
     fn close(&mut self) -> Result<()> {
@@ -502,13 +524,6 @@ impl Recorder {
             if let Some((event, _)) = self.gap.take() {
                 self.store.end_event(event, t)?;
             }
-        }
-        if self
-            .last_heartbeat
-            .is_none_or(|h| h.elapsed() >= Duration::from_secs(2))
-        {
-            self.store.heartbeat(&self.config.id, t)?;
-            self.last_heartbeat = Some(Instant::now());
         }
         let (pts, utc) = self.anchor.unwrap();
         let at = utc + (frame.pts - pts) / 90;

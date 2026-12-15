@@ -87,6 +87,7 @@ async fn run() -> Result<()> {
     let result = tokio::select! {
         result=axum::serve(listener,app)=>result.map_err(Into::into),
         _=monitor(svc.clone())=>Err(anyhow::anyhow!("volume lost")),
+        _=svc.heartbeats()=>Err(anyhow::anyhow!("heartbeat task stopped")),
         _=term.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(())
     };

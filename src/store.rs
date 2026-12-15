@@ -383,11 +383,23 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn heartbeat(&self, c: &str, t: i64) -> Result<()> {
-        self.conn().execute(
-            "INSERT OR REPLACE INTO heartbeat VALUES(?,?)",
-            params![c, t],
-        )?;
+    pub fn heartbeat(&self, latest: &[(String, i64)]) -> Result<()> {
+        if latest.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO heartbeat(camera,last) VALUES(?,?)
+                 ON CONFLICT(camera) DO UPDATE SET last=excluded.last
+                 WHERE heartbeat.last<>excluded.last",
+            )?;
+            for (camera, time) in latest {
+                upsert.execute(params![camera, time])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn events(&self, cam: &str, from: i64, to: i64) -> Result<Vec<Incident>> {
@@ -526,6 +538,28 @@ mod tests {
         .unwrap();
         (dir, db, c)
     }
+    #[test]
+    fn heartbeat_batch_is_atomic_and_tracks_clock_corrections() {
+        let (_dir, db, camera) = instance();
+        let read = || {
+            db.conn()
+                .query_row(
+                    "SELECT last FROM heartbeat WHERE camera=?",
+                    [&camera.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        db.heartbeat(&[(camera.id.clone(), 42)]).unwrap();
+        assert!(
+            db.heartbeat(&[(camera.id.clone(), 43), (id(), 43)])
+                .is_err()
+        );
+        assert_eq!(read(), 42);
+        db.heartbeat(&[(camera.id.clone(), 17)]).unwrap();
+        assert_eq!(read(), 17);
+    }
+
     #[test]
     fn exclusive_persistent_store() {
         let (dir, db, _) = instance();

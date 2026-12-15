@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess as sp
+import sqlite3
 import sys
 import tempfile
 import time
@@ -67,6 +68,10 @@ def run():
             else:
                 assert any(e["kind"] == "stalled" and e["end"] for e in failures)
         service.stop()
+        with sqlite3.connect(data / "index.sqlite") as db:
+            timestamps = dict(db.execute("SELECT camera,last FROM heartbeat"))
+        assert set(timestamps) == set(cameras)
+        assert all(timestamps[c] > previous[c]["last_frame"] for c in cameras)
         files = list((data / "archive").glob("*.mp4"))
         assert len(files) >= 14
         assert not list((data / "archive").glob("*.part"))
