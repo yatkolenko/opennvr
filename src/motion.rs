@@ -1,0 +1,376 @@
+//! Local motion previews. Decode on a bounded worker, outside the recorder.
+use crate::source::Frame;
+use bytes::Bytes;
+use jpeg_encoder::{ColorType, Encoder};
+use openh264::{decoder::Decoder, formats::YUVSource};
+
+const COLS: usize = 160;
+const ROWS: usize = 120;
+const HALF_SECOND: i64 = 45_000;
+const MAX_EDGE: usize = 640;
+
+struct Zone {
+    indices: Box<[u16]>,
+    required: usize,
+}
+
+impl Zone {
+    fn new(vertices: &[[f64; 2]], sensitivity: u8) -> Option<Self> {
+        if vertices.len() < 3 || !vertices.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+            return None;
+        }
+        let indices: Box<[u16]> = (0..COLS * ROWS)
+            .filter(|&i| {
+                let x = ((i % COLS) as f64 + 0.5) / COLS as f64;
+                let y = ((i / COLS) as f64 + 0.5) / ROWS as f64;
+                contains(vertices, x, y)
+            })
+            .map(|i| i as u16)
+            .collect();
+        if indices.is_empty() {
+            return None;
+        }
+        let required = (indices.len() * usize::from(101 - sensitivity.min(100))).div_ceil(1000);
+        Some(Self { indices, required })
+    }
+
+    fn changed(&self, before: &[u8], after: &[u8]) -> bool {
+        self.indices
+            .iter()
+            .map(|&i| usize::from(i))
+            .filter(|&i| before[i].abs_diff(after[i]) > 24)
+            .nth(self.required - 1)
+            .is_some()
+    }
+}
+
+// Odd-even rule, including concave zones. A horizontal edge never crosses
+// the horizontal ray, so the division below always has a nonzero denominator.
+fn contains(vertices: &[[f64; 2]], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let [mut x0, mut y0] = vertices[vertices.len() - 1];
+    for &[x1, y1] in vertices {
+        if (y1 > y) != (y0 > y) && x < (x0 - x1) * (y - y1) / (y0 - y1) + x1 {
+            inside = !inside;
+        }
+        (x0, y0) = (x1, y1);
+    }
+    inside
+}
+
+pub struct Detector {
+    decoder: Option<Decoder>,
+    avcc: Bytes,
+    packet: Vec<u8>,
+    last_frame: Option<i64>,
+    last_sample: Option<i64>,
+    zones: Vec<Zone>,
+    previous: Vec<u8>,
+    current: Vec<u8>,
+    pixels: Vec<u8>,
+}
+
+impl Detector {
+    /// Coordinates are fractions of image width and height. An empty zone
+    /// list covers the whole frame. Invalid polygons never expand coverage.
+    pub fn new(zones: &[Vec<[f64; 2]>], sensitivity: u8) -> Option<Self> {
+        let zones = if zones.is_empty() {
+            let full = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            vec![Zone::new(&full, sensitivity)?]
+        } else {
+            zones
+                .iter()
+                .map(|z| Zone::new(z, sensitivity))
+                .collect::<Option<_>>()?
+        };
+        Some(Self {
+            decoder: Some(Decoder::new().ok()?),
+            avcc: Bytes::new(),
+            packet: Vec::new(),
+            last_frame: None,
+            last_sample: None,
+            zones,
+            previous: vec![0; COLS * ROWS],
+            current: vec![0; COLS * ROWS],
+            pixels: Vec::new(),
+        })
+    }
+
+    /// Discard reference pictures after a transport or queue gap. The next
+    /// keyframe sets a fresh baseline without generating a motion event.
+    pub fn reset(&mut self) {
+        self.decoder = None;
+        self.avcc = Bytes::new();
+        self.last_frame = None;
+        self.last_sample = None;
+    }
+
+    /// Feed every frame in decoding order. Keep the decoder's references even
+    /// when skipping JPEG encoding and motion analysis between sample times.
+    pub fn sample(&mut self, f: &Frame) -> Option<(Bytes, bool)> {
+        if let Some(last) = self.last_frame
+            && (self.avcc != f.avcc || last.abs_diff(f.pts) > 180_000 || (f.key && f.pts <= last))
+        {
+            self.reset();
+        }
+        if self.last_frame.is_none() && !f.key {
+            return None;
+        }
+        if annex_b(f, &mut self.packet).is_none() {
+            self.reset();
+            return None;
+        }
+        if self.decoder.is_none() {
+            self.decoder = Some(Decoder::new().ok()?);
+        }
+        self.last_frame = Some(f.pts);
+        self.avcc = f.avcc.clone();
+        let image = match self.decoder.as_mut()?.decode(&self.packet) {
+            Ok(image) => image?,
+            Err(_) => {
+                self.reset();
+                return None;
+            }
+        };
+        if self
+            .last_sample
+            .is_some_and(|last| f.pts.saturating_sub(last) < HALF_SECOND)
+        {
+            return None;
+        }
+        let jpeg = preview(&image, &mut self.pixels)?;
+        luma_grid(&image, &mut self.current);
+        let motion = self.last_sample.is_some()
+            && self
+                .zones
+                .iter()
+                .any(|zone| zone.changed(&self.previous, &self.current));
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.last_sample = Some(f.pts);
+        Some((jpeg, motion))
+    }
+}
+
+fn position(i: usize, target: usize, source: usize) -> usize {
+    ((2 * i + 1) * source) / (2 * target)
+}
+
+fn luma_grid(image: &impl YUVSource, out: &mut [u8]) {
+    let (width, height) = image.dimensions();
+    let stride = image.strides().0;
+    for (row, line) in out.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+        let start = position(row, ROWS, height) * stride;
+        for (col, value) in line.iter_mut().enumerate() {
+            *value = image.y()[start + position(col, COLS, width)];
+        }
+    }
+}
+
+fn preview(image: &impl YUVSource, pixels: &mut Vec<u8>) -> Option<Bytes> {
+    let (width, height) = image.dimensions();
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return None;
+    }
+    let scale = width.max(height).max(MAX_EDGE);
+    let w = (width * MAX_EDGE / scale).max(1);
+    let h = (height * MAX_EDGE / scale).max(1);
+    let (ys, us, vs) = image.strides();
+    pixels.clear();
+    pixels.reserve(w * h * 3);
+    for row in 0..h {
+        let y = position(row, h, height);
+        for col in 0..w {
+            let x = position(col, w, width);
+            let luma = image.y()[y * ys + x];
+            let u = image.u()[y / 2 * us + x / 2];
+            let v = image.v()[y / 2 * vs + x / 2];
+            pixels.extend_from_slice(&[luma, u, v]);
+        }
+    }
+    let mut data = Vec::new();
+    Encoder::new(&mut data, 78)
+        .encode(pixels, w as u16, h as u16, ColorType::Ycbcr)
+        .ok()?;
+    Some(data.into())
+}
+
+// Retina supplies MP4 length prefixes. OpenH264 expects Annex B start codes,
+// plus parameter sets on random access pictures.
+fn annex_b(f: &Frame, out: &mut Vec<u8>) -> Option<()> {
+    out.clear();
+    if f.key {
+        let config = &f.avcc;
+        if *config.first()? != 1 || config.get(4)? & 3 != 3 {
+            return None;
+        }
+        let mut sets = config.get(5..)?;
+        for mask in [31, 255] {
+            let (&count, rest) = sets.split_first()?;
+            sets = rest;
+            if count & mask == 0 {
+                return None;
+            }
+            for _ in 0..count & mask {
+                let (length, rest) = sets.split_at_checked(2)?;
+                let len = usize::from(u16::from_be_bytes(length.try_into().ok()?));
+                sets = append_nal(out, rest, len)?;
+            }
+        }
+    }
+    let mut data = f.data.as_ref();
+    if data.is_empty() {
+        return None;
+    }
+    while !data.is_empty() {
+        let (length, rest) = data.split_at_checked(4)?;
+        let len = u32::from_be_bytes(length.try_into().ok()?) as usize;
+        data = append_nal(out, rest, len)?;
+    }
+    Some(())
+}
+
+fn append_nal<'a>(out: &mut Vec<u8>, data: &'a [u8], len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return None;
+    }
+    let (nal, remaining) = data.split_at_checked(len)?;
+    out.extend_from_slice(&[0, 0, 0, 1]);
+    out.extend_from_slice(nal);
+    Some(remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openh264::formats::YUVBuffer;
+
+    #[test]
+    fn threshold_is_relative_to_each_zone_and_excludes_noise() {
+        let half = [[0., 0.], [0.5, 0.], [0.5, 1.], [0., 1.]];
+        let zone = Zone::new(&half, 100).unwrap();
+        assert_eq!(zone.indices.len(), 9600);
+        let before = vec![40; COLS * ROWS];
+        let mut after = before.clone();
+        after[80..160].fill(200);
+        assert!(!zone.changed(&before, &after));
+        after[..80].fill(64);
+        assert!(!zone.changed(&before, &after));
+        after[..9].fill(65);
+        assert!(!zone.changed(&before, &after));
+        after[9] = 15;
+        assert!(zone.changed(&before, &after));
+        assert!(!Zone::new(&half, 50).unwrap().changed(&before, &after));
+    }
+
+    #[test]
+    fn concave_polygons_exclude_the_notch() {
+        let vertices = [
+            [0., 0.],
+            [1., 0.],
+            [1., 0.4],
+            [0.4, 0.4],
+            [0.4, 1.],
+            [0., 1.],
+        ];
+        assert!(!contains(&vertices, 0.8, 0.8));
+        assert!(contains(&vertices, 0.2, 0.8));
+        assert!(contains(&vertices, 0.8, 0.2));
+        assert!(Zone::new(&[[0.; 2]; 3], 90).is_none());
+        assert!(Zone::new(&[[f64::NAN; 2]; 3], 90).is_none());
+        assert!(Zone::new(&[], 90).is_none());
+    }
+
+    #[test]
+    fn preview_preserves_aspect_ratio_and_caps_the_long_edge() {
+        let mut pixels = Vec::new();
+        for (width, height, expected) in [
+            (1280, 720, (640, 360)),
+            (400, 800, (320, 640)),
+            (320, 240, (320, 240)),
+        ] {
+            let frame = YUVBuffer::new(width, height);
+            let jpeg = preview(&frame, &mut pixels).unwrap();
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+            assert!(jpeg.ends_with(&[0xff, 0xd9]));
+            let sof = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+            let h = u16::from_be_bytes(jpeg[sof + 5..sof + 7].try_into().unwrap());
+            let w = u16::from_be_bytes(jpeg[sof + 7..sof + 9].try_into().unwrap());
+            assert_eq!((w, h), expected);
+        }
+    }
+
+    #[test]
+    fn annex_b_prepends_headers_and_rejects_truncation() {
+        let mut frame = Frame {
+            data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 1]),
+            avcc: Bytes::from_static(&[1, 66, 0, 13, 255, 225, 0, 1, 0x67, 1, 0, 1, 0x68]),
+            width: 320,
+            height: 240,
+            pts: 0,
+            key: true,
+        };
+        let mut out = Vec::new();
+        annex_b(&frame, &mut out).unwrap();
+        assert_eq!(
+            out,
+            [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1]
+        );
+        frame.avcc.truncate(12);
+        assert!(annex_b(&frame, &mut out).is_none());
+        frame.key = false;
+        annex_b(&frame, &mut out).unwrap();
+        assert_eq!(out, [0, 0, 0, 1, 0x65, 1]);
+        frame.data.truncate(5);
+        assert!(annex_b(&frame, &mut out).is_none());
+    }
+
+    // Exercise the real decoder without files or a camera. Each half can
+    // change independently and every synthetic picture starts a new GOP.
+    fn synthetic_key(left: u8, right: u8, pts: i64) -> Frame {
+        let mut yuv = vec![128; COLS * ROWS * 3 / 2];
+        for line in yuv[..COLS * ROWS].as_chunks_mut::<COLS>().0 {
+            line[..COLS / 2].fill(left);
+            line[COLS / 2..].fill(right);
+        }
+        let image = YUVBuffer::from_vec(yuv, COLS, ROWS);
+        let mut encoder = openh264::encoder::Encoder::new().unwrap();
+        let encoded = encoder.encode(&image).unwrap().to_vec();
+        let units: Vec<_> = openh264::nal_units(&encoded).map(|nal| &nal[3..]).collect();
+        let sps = units.iter().find(|nal| nal[0] & 31 == 7).unwrap();
+        let pps = units.iter().find(|nal| nal[0] & 31 == 8).unwrap();
+        let mut avcc = vec![1, sps[1], sps[2], sps[3], 255, 225];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(pps);
+        let mut data = Vec::new();
+        for nal in units.iter().filter(|nal| nal[0] & 31 == 5) {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        Frame {
+            data: data.into(),
+            avcc: avcc.into(),
+            width: COLS as u16,
+            height: ROWS as u16,
+            pts,
+            key: true,
+        }
+    }
+
+    #[test]
+    fn decoder_samples_twice_a_second_and_resets_after_reconnect() {
+        let left = vec![[0., 0.], [0.5, 0.], [0.5, 1.], [0., 1.]];
+        let mut detector = Detector::new(&[left], 50).unwrap();
+        let first = synthetic_key(30, 30, 0);
+        let mut outside = synthetic_key(30, 200, 9000);
+        let inside = synthetic_key(200, 200, 90000);
+        assert!(!detector.sample(&first).unwrap().1);
+        assert!(detector.sample(&outside).is_none());
+        outside.pts = 45000;
+        assert!(!detector.sample(&outside).unwrap().1);
+        assert!(detector.sample(&inside).unwrap().1);
+        assert!(!detector.sample(&first).unwrap().1);
+    }
+}

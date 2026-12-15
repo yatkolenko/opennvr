@@ -1,0 +1,515 @@
+//! One writer thread per camera. No detector, viewer or network I/O on that thread.
+use crate::{
+    media::{self, Sample, Writer},
+    motion::Detector,
+    source::{self, Event, Frame, Input},
+    store::{Camera, Clip, Store, id, now},
+};
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{broadcast, mpsc, watch},
+    task::JoinHandle,
+};
+
+#[derive(Serialize, Clone)]
+pub struct Status {
+    #[serde(flatten)]
+    pub config: Camera,
+    pub status: &'static str,
+    pub recording: bool,
+    pub width: u16,
+    pub height: u16,
+    pub last_frame: Option<i64>,
+    pub last_saved: Option<i64>,
+    pub last_detection: Option<i64>,
+}
+#[derive(Clone)]
+pub struct Feed {
+    pub state: Arc<Mutex<Status>>,
+    pub preview: Arc<Mutex<Option<(i64, Bytes)>>>,
+    pub live: broadcast::Sender<Option<Frame>>,
+}
+pub struct Service {
+    pub store: Arc<Store>,
+    pub feeds: Mutex<HashMap<String, Feed>>,
+    workers: tokio::sync::Mutex<HashMap<String, Worker>>,
+    pub wake: watch::Sender<u64>,
+    pub started: Instant,
+}
+struct Worker {
+    stop: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+impl Worker {
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Service {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            feeds: Mutex::default(),
+            workers: Default::default(),
+            wake: watch::channel(0).0,
+            started: Instant::now(),
+        }
+    }
+    pub async fn shutdown(&self) {
+        let workers = std::mem::take(&mut *self.workers.lock().await);
+        for w in workers.values() {
+            w.stop.send_replace(true);
+        }
+        for w in workers.into_values() {
+            w.stop().await;
+        }
+    }
+    pub async fn start(&self, c: Camera) -> Result<()> {
+        let mut workers = self.workers.lock().await;
+        let ep = self.store.endpoint(&c)?;
+        if let Some(old) = workers.remove(&c.id) {
+            old.stop().await;
+        }
+        let last = self.store.conn().query_row(
+            "SELECT max(end) FROM clips WHERE camera=?",
+            [&c.id],
+            |r| r.get(0),
+        )?;
+        let feed = Feed {
+            state: Arc::new(Mutex::new(Status {
+                config: c.clone(),
+                status: "connecting",
+                recording: false,
+                width: 0,
+                height: 0,
+                last_frame: None,
+                last_saved: last,
+                last_detection: None,
+            })),
+            preview: Default::default(),
+            live: broadcast::channel(32).0,
+        };
+        self.feeds
+            .lock()
+            .unwrap()
+            .insert(c.id.clone(), feed.clone());
+        let (stop, rx) = watch::channel(false);
+        let (tx, mut incoming) = mpsc::channel(24);
+        let input = Input {
+            url: ep.url,
+            username: ep.username,
+            password: ep.password,
+        };
+        let mut tasks = vec![tokio::spawn(source::run(
+            input.clone(),
+            tx,
+            rx.clone(),
+            self.wake.subscribe(),
+        ))];
+        let (preview_tx, mut frames) = mpsc::channel(6);
+        let (motion, changes) = watch::channel(None);
+        let detector_feed = feed.clone();
+        let config = c.clone();
+        let use_sub = !ep.sub_url.is_empty() && ep.sub_url != input.url;
+        if use_sub {
+            let tx = preview_tx.clone();
+            tasks.push(tokio::spawn(source::run(
+                Input {
+                    url: ep.sub_url,
+                    ..input
+                },
+                tx,
+                rx,
+                self.wake.subscribe(),
+            )));
+        }
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let Some(mut detector) = Detector::new(&config.zones, config.sensitivity) else {
+                return;
+            };
+            while let Some(event) = frames.blocking_recv() {
+                match event {
+                    Event::Offline(_) => detector.reset(),
+                    Event::Frame(frame) => {
+                        if let Some((jpeg, moved)) = detector.sample(&frame) {
+                            let t = now();
+                            *detector_feed.preview.lock().unwrap() = Some((t, jpeg));
+                            detector_feed.state.lock().unwrap().last_detection = Some(t);
+                            if moved {
+                                motion.send_replace(Some(Instant::now()));
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        let store = self.store.clone();
+        let cid = c.id.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let mut r = Recorder::new(c, store, feed, changes);
+            let mut skipped = false;
+            while let Some(event) = incoming.blocking_recv() {
+                if !use_sub {
+                    if skipped {
+                        skipped = preview_tx.try_send(Event::Offline("lag")).is_err();
+                    }
+                    if !skipped {
+                        let copy = match &event {
+                            Event::Offline(s) => Event::Offline(s),
+                            Event::Frame(f) => Event::Frame(f.clone()),
+                        };
+                        skipped = preview_tx.try_send(copy).is_err();
+                    }
+                }
+                if r.handle(event).is_err() {
+                    r.failed();
+                }
+            }
+            if r.close().is_err() {
+                r.failed();
+            }
+            r.clear_motion();
+            let _ = r.feed.live.send(None);
+        }));
+        workers.insert(cid, Worker { stop, tasks });
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Stamped {
+    frame: Frame,
+    utc: i64,
+}
+struct Segment {
+    clip: Clip,
+    writer: Writer,
+    first: i64,
+    base: u64,
+    sequence: u32,
+    batch: Vec<Sample>,
+    bytes: usize,
+    written: u64,
+    last_flush: Instant,
+    period: u32,
+}
+impl Segment {
+    fn open(store: &Store, cam: &str, s: &Stamped) -> Result<Self> {
+        ensure!(s.frame.key);
+        let clip = Clip {
+            id: id(),
+            camera: cam.into(),
+            start: s.utc,
+            end: 0,
+            size: 0,
+            protected: false,
+        };
+        let init = media::init(&s.frame.avcc, s.frame.width, s.frame.height);
+        let writer = Writer::create(&store.part(&clip)?, &init)?;
+        Ok(Self {
+            clip,
+            writer,
+            first: s.frame.pts,
+            base: 0,
+            sequence: 1,
+            batch: Vec::new(),
+            bytes: 0,
+            written: init.len() as u64,
+            last_flush: Instant::now(),
+            period: 4500,
+        })
+    }
+    fn push(&mut self, frame: Frame) {
+        let pts = frame.pts - self.first;
+        if let Some(prev) = self.batch.last_mut() {
+            let diff = pts - prev.pts;
+            if (90..=180_000).contains(&diff) {
+                self.period = diff as u32;
+                prev.duration = self.period;
+            }
+        }
+        self.bytes += frame.data.len();
+        self.batch.push(Sample {
+            data: frame.data,
+            pts,
+            key: frame.key,
+            duration: self.period,
+        });
+    }
+    fn flush(&mut self, store: &Store, feed: &Feed) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let frag = media::fragment(self.sequence, self.base, &self.batch);
+        ensure!(!frag.is_empty());
+        self.written += frag.len() as u64;
+        store.reserve(&self.clip.camera, self.written, frag.len() as u64)?;
+        self.writer.append(&frag)?;
+        self.base += self
+            .batch
+            .iter()
+            .map(|f| u64::from(f.duration))
+            .sum::<u64>();
+        self.batch.clear();
+        self.sequence += 1;
+        self.bytes = 0;
+        self.last_flush = Instant::now();
+        let mut status = feed.state.lock().unwrap();
+        status.last_saved = Some(self.clip.start + (self.base / 90) as i64);
+        status.recording = true;
+        Ok(())
+    }
+}
+
+struct Recorder {
+    config: Camera,
+    store: Arc<Store>,
+    feed: Feed,
+    segment: Option<Segment>,
+    ring: VecDeque<Stamped>,
+    buffered: usize,
+    avcc: Bytes,
+    changes: watch::Receiver<Option<Instant>>,
+    active: Option<(i64, Instant)>,
+    gap: Option<(i64, &'static str)>,
+    since: Instant,
+    anchor: Option<(i64, i64)>,
+    retry: Option<Instant>,
+    last_heartbeat: Option<Instant>,
+}
+impl Recorder {
+    fn new(
+        config: Camera,
+        store: Arc<Store>,
+        feed: Feed,
+        changes: watch::Receiver<Option<Instant>>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            feed,
+            changes,
+            segment: None,
+            ring: VecDeque::new(),
+            buffered: 0,
+            avcc: Bytes::new(),
+            active: None,
+            gap: None,
+            since: Instant::now(),
+            anchor: None,
+            retry: None,
+            last_heartbeat: None,
+        }
+    }
+    fn close(&mut self) -> Result<()> {
+        if let Some(mut segment) = self.segment.take() {
+            segment.flush(&self.store, &self.feed)?;
+            let info = segment.writer.finish()?;
+            self.store.publish(&segment.clip, info, false)?;
+            self.store.release(&self.config.id);
+        }
+        self.feed.state.lock().unwrap().recording = false;
+        Ok(())
+    }
+    fn clear_motion(&mut self) {
+        if let Some((event, _)) = self.active.take() {
+            let _ = self.store.end_event(event, now());
+        }
+    }
+    fn reset(&mut self) {
+        self.avcc = Bytes::new();
+        self.anchor = None;
+        self.ring.clear();
+        self.buffered = 0;
+        self.clear_motion();
+        let _ = self.feed.live.send(None);
+    }
+    fn gap(&mut self, kind: &'static str) {
+        let mut state = self.feed.state.lock().unwrap();
+        state.recording = false;
+        state.status = kind;
+        let t = state.last_frame.unwrap_or_else(now);
+        drop(state);
+        if self.gap.is_some_and(|(_, reason)| reason == kind) {
+            return;
+        }
+        if let Some((event, _)) = self.gap.take() {
+            let _ = self.store.end_event(event, now());
+        }
+        if let Ok(event) = self.store.start_event(&self.config.id, kind, t) {
+            self.gap = Some((event, kind));
+        }
+    }
+    fn failed(&mut self) {
+        self.segment = None;
+        self.store.release(&self.config.id);
+        self.reset();
+        self.gap("storage");
+        self.retry = Some(Instant::now() + Duration::from_secs(5));
+    }
+    fn handle(&mut self, event: Event) -> Result<()> {
+        let frame = match event {
+            Event::Frame(f) => f,
+            Event::Offline(reason) => {
+                self.close()?;
+                self.reset();
+                self.gap(match reason {
+                    "stalled" | "frozen" => "stalled",
+                    "auth" => "auth",
+                    _ => "offline",
+                });
+                return Ok(());
+            }
+        };
+        let t = now();
+        if self.retry.is_some_and(|d| Instant::now() < d) {
+            return Ok(());
+        }
+        self.retry = None;
+        if self.avcc != frame.avcc {
+            self.close()?;
+            self.reset();
+            if !frame.key {
+                return Ok(());
+            }
+            self.avcc = frame.avcc.clone();
+            self.anchor = Some((frame.pts, t));
+            self.since = Instant::now();
+            self.store.online(&self.config.id, t)?;
+            if let Some((event, _)) = self.gap.take() {
+                self.store.end_event(event, t)?;
+            }
+        }
+        if self
+            .last_heartbeat
+            .is_none_or(|h| h.elapsed() >= Duration::from_secs(2))
+        {
+            self.store.heartbeat(&self.config.id, t)?;
+            self.last_heartbeat = Some(Instant::now());
+        }
+        let (pts, utc) = self.anchor.unwrap();
+        let at = utc + (frame.pts - pts) / 90;
+        if frame.key && t.abs_diff(at) > 5000 {
+            self.close()?;
+            self.ring.clear();
+            self.buffered = 0;
+            self.anchor = Some((frame.pts, t));
+            let e = self.store.start_event(&self.config.id, "clock", t)?;
+            self.store.end_event(e, t)?;
+        }
+        let (pts, utc) = self.anchor.unwrap();
+        let stamp = Stamped {
+            utc: utc + (frame.pts - pts) / 90,
+            frame,
+        };
+        {
+            let mut state = self.feed.state.lock().unwrap();
+            state.status = "online";
+            state.last_frame = Some(t);
+            state.width = stamp.frame.width;
+            state.height = stamp.frame.height;
+        }
+        let _ = self.feed.live.send(Some(stamp.frame.clone()));
+        if self.changes.has_changed().unwrap_or(false) {
+            let motion = *self.changes.borrow_and_update();
+            if let Some(trigger) = motion.filter(|m| *m >= self.since) {
+                let event = match self.active {
+                    Some((event, _)) => event,
+                    None => self.store.start_event(&self.config.id, "motion", t)?,
+                };
+                self.active = Some((
+                    event,
+                    trigger
+                        + Duration::from_secs(u64::from(self.config.post))
+                            .max(Duration::from_millis(750)),
+                ));
+            }
+        }
+        if self.active.is_some_and(|(_, until)| Instant::now() > until) {
+            self.clear_motion();
+        }
+        let wanted = self.config.mode == "continuous"
+            || (self.config.mode == "motion" && self.active.is_some());
+        if !wanted {
+            self.close()?;
+            if self.config.mode == "motion" {
+                self.buffer(stamp);
+            }
+            return Ok(());
+        }
+        if stamp.frame.key
+            && self
+                .segment
+                .as_ref()
+                .is_some_and(|s| stamp.frame.pts - s.first >= 30 * 90_000)
+        {
+            self.close()?;
+        }
+        if self.segment.is_none() {
+            if self.ring.is_empty() && !stamp.frame.key {
+                return Ok(());
+            }
+            let start = self.ring.front().unwrap_or(&stamp);
+            self.segment = Some(Segment::open(&self.store, &self.config.id, start)?);
+            while let Some(old) = self.ring.pop_front() {
+                self.write(old.frame)?;
+            }
+            self.buffered = 0;
+        }
+        self.write(stamp.frame)
+    }
+    fn buffer(&mut self, s: Stamped) {
+        if self.ring.is_empty() && !s.frame.key {
+            return;
+        }
+        self.buffered += s.frame.data.len();
+        let before = s.frame.pts - i64::from(self.config.pre) * 90_000;
+        self.ring.push_back(s);
+        while self.buffered > 24 * 1024 * 1024
+            || self.ring.len() > 4096
+            || self
+                .ring
+                .iter()
+                .skip(1)
+                .find(|s| s.frame.key)
+                .is_some_and(|s| s.frame.pts <= before)
+        {
+            if self.ring.is_empty() {
+                break;
+            }
+            loop {
+                let Some(old) = self.ring.pop_front() else {
+                    break;
+                };
+                self.buffered -= old.frame.data.len();
+                if self.ring.front().is_none_or(|s| s.frame.key) {
+                    break;
+                }
+            }
+        }
+    }
+    fn write(&mut self, f: Frame) -> Result<()> {
+        let s = self.segment.as_mut().unwrap();
+        let elapsed = f.pts - s.first - s.base as i64;
+        s.push(f);
+        if elapsed >= 162_000
+            || s.last_flush.elapsed() >= Duration::from_millis(1800)
+            || s.batch.len() >= 1024
+            || s.bytes >= 4 * 1024 * 1024
+        {
+            s.flush(&self.store, &self.feed)?;
+        }
+        Ok(())
+    }
+}
