@@ -28,7 +28,7 @@ cargo run --locked
 
 Open [the local dashboard](http://127.0.0.1:19864/). Use the one-time setup code from `setup.token` in the data directory to create the owner account. In the system settings, add `rtsp://127.0.0.1:18554/stream` as a camera and select continuous recording. The first clip appears in the archive after about 30 seconds or when you stop the service cleanly. New installations start with a 2 GB recording quota and a 5 GB free-space reserve.
 
-The default build supports H.264. For H.265, build the [optional HEVC decoder](packaging/hevc/README.md) and pass `--features hevc` to Cargo. The decoder runs inside the service. The recorder runs without the FFmpeg executable.
+The default build supports H.264. For H.265, build the [optional HEVC decoder](packaging/hevc/README.md) and pass `--features hevc` to Cargo. This build uses libavcodec to decode both formats inside the service. On systems with limited memory, choose a lower-resolution substream for motion detection.
 
 For Synology DSM, follow the [SPK build and installation instructions](packaging/README.md). The package targets x86-64 DSM systems. OpenNVR listens only on the loopback interface. DSM serves the dashboard over HTTPS at `/opennvr/`.
 
