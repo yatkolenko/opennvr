@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -30,6 +30,10 @@ pub struct Status {
     pub detector_fallback: bool,
     #[serde(skip)]
     preview_at: Option<Instant>,
+    #[serde(skip)]
+    pending_motion: Option<Instant>,
+    #[serde(skip)]
+    preview_lag: bool,
     pub recording: bool,
     pub width: u16,
     pub height: u16,
@@ -50,7 +54,9 @@ pub struct Feed {
 pub struct Service {
     pub store: Arc<Store>,
     pub feeds: Mutex<HashMap<String, Feed>>,
-    workers: tokio::sync::Mutex<HashMap<String, Worker>>,
+    // None closes admission permanently, including configuration changes
+    // that outlive a disconnected HTTP client during shutdown.
+    workers: tokio::sync::Mutex<Option<HashMap<String, Worker>>>,
     pub wake: watch::Sender<u64>,
     pub started: Instant,
 }
@@ -72,13 +78,13 @@ impl Service {
         Self {
             store,
             feeds: Mutex::default(),
-            workers: Default::default(),
+            workers: tokio::sync::Mutex::new(Some(HashMap::new())),
             wake: watch::channel(0).0,
             started: Instant::now(),
         }
     }
     pub async fn shutdown(&self) {
-        let workers = std::mem::take(&mut *self.workers.lock().await);
+        let workers = self.workers.lock().await.take().unwrap_or_default();
         for w in workers.values() {
             w.stop.send_replace(true);
         }
@@ -111,16 +117,29 @@ impl Service {
         }
     }
     pub async fn start(&self, c: Camera) -> Result<()> {
-        let mut workers = self.workers.lock().await;
-        let ep = self.store.endpoint(&c)?;
+        let mut guard = self.workers.lock().await;
+        let workers = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("recorder stopped"))?;
+        let store = self.store.clone();
+        let (c, ep) =
+            tokio::task::spawn_blocking(move || store.endpoint(&c).map(|ep| (c, ep))).await??;
         if let Some(old) = workers.remove(&c.id) {
             old.stop().await;
         }
-        let last = self.store.conn().query_row(
-            "SELECT max(end) FROM clips WHERE camera=?",
-            [&c.id],
-            |r| r.get(0),
-        )?;
+        let store = self.store.clone();
+        let camera = c.id.clone();
+        let last = tokio::task::spawn_blocking(move || -> Result<Option<i64>> {
+            if c.paused {
+                store.online(&camera, now())?;
+            }
+            Ok(store.conn().query_row(
+                "SELECT max(end) FROM clips WHERE camera=?",
+                [&camera],
+                |r| r.get(0),
+            )?)
+        })
+        .await??;
         let feed = Feed {
             state: Arc::new(Mutex::new(Status {
                 config: c.clone(),
@@ -129,6 +148,8 @@ impl Service {
                 detector_reason: None,
                 detector_fallback: false,
                 preview_at: None,
+                pending_motion: None,
+                preview_lag: false,
                 recording: false,
                 width: 0,
                 height: 0,
@@ -148,29 +169,28 @@ impl Service {
             .unwrap()
             .insert(c.id.clone(), feed.clone());
         if c.paused {
-            self.store.online(&c.id, now())?;
             return Ok(());
         }
         let (stop, rx) = watch::channel(false);
-        let (tx, mut incoming) = mpsc::channel(24);
         let input = Input {
             url: ep.url,
             username: ep.username,
             password: ep.password,
         };
+        let (preview_tx, mut frames) = mpsc::channel(6);
+        let use_sub = !ep.sub_url.is_empty() && ep.sub_url != input.url;
+        let (tx, mut incoming) =
+            WriterInput::new(feed.state.clone(), (!use_sub).then(|| preview_tx.clone()));
         let mut tasks = vec![tokio::spawn(source::run(
             input.clone(),
             tx,
             rx.clone(),
             self.wake.subscribe(),
         ))];
-        let (preview_tx, mut frames) = mpsc::channel(6);
-        let (motion, changes) = watch::channel(None);
         let detector_feed = feed.clone();
         let config = c.clone();
-        let use_sub = !ep.sub_url.is_empty() && ep.sub_url != input.url;
         if use_sub {
-            let tx = preview_tx.clone();
+            let tx = preview_tx;
             tasks.push(tokio::spawn(source::run(
                 Input {
                     url: ep.sub_url,
@@ -204,14 +224,12 @@ impl Service {
                         if let Some((jpeg, moved)) = detector.sample(&frame) {
                             let t = now();
                             *detector_feed.preview.lock().unwrap() = Some((t, jpeg));
-                            {
-                                let mut state = detector_feed.state.lock().unwrap();
-                                state.last_detection = Some(t);
-                                state.preview_at = Some(Instant::now());
-                                state.detector_reason = None;
-                            }
+                            let mut state = detector_feed.state.lock().unwrap();
+                            state.last_detection = Some(t);
+                            state.preview_at = Some(Instant::now());
+                            state.detector_reason = None;
                             if moved {
-                                motion.send_replace(Some(Instant::now()));
+                                state.pending_motion = state.preview_at;
                             }
                         }
                     }
@@ -221,21 +239,9 @@ impl Service {
         let store = self.store.clone();
         let cid = c.id.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
-            let mut r = Recorder::new(c, store, feed, changes);
-            let mut skipped = false;
-            while let Some(event) = incoming.blocking_recv() {
-                if !use_sub {
-                    if skipped {
-                        skipped = preview_tx.try_send(Event::Offline("lag")).is_err();
-                    }
-                    if !skipped {
-                        let copy = match &event {
-                            Event::Offline(s) => Event::Offline(s),
-                            Event::Frame(f) => Event::Frame(f.clone()),
-                        };
-                        skipped = preview_tx.try_send(copy).is_err();
-                    }
-                }
+            let mut r = Recorder::new(c, store, feed);
+            while let Some((event, budget)) = incoming.blocking_recv() {
+                drop(budget);
                 if r.handle(event).is_err() {
                     r.failed();
                 }
@@ -243,11 +249,98 @@ impl Service {
             if r.close().is_err() {
                 r.failed();
             }
-            r.clear_motion();
+            r.clear_motion(now());
             let _ = r.feed.live.send(None);
         }));
         workers.insert(cid, Worker { stop, tasks });
         Ok(())
+    }
+}
+
+// A slow fsync must not stop RTSP reads or shift events to the time at
+// which the writer resumed. Bound the same queue by count and compressed
+// bytes. Semaphore permits do not allocate the idle budget.
+const QUEUE_FRAMES: usize = 600;
+const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+struct Received {
+    event: Event,
+    utc: i64,
+    at: Instant,
+    preview: Option<Instant>,
+    motion: Option<Instant>,
+}
+
+type Queued = (Received, OwnedSemaphorePermit);
+
+struct WriterInput {
+    tx: mpsc::Sender<Queued>,
+    budget: Arc<Semaphore>,
+    state: Arc<Mutex<Status>>,
+    detector: Option<mpsc::Sender<Event>>,
+}
+
+impl WriterInput {
+    fn new(
+        state: Arc<Mutex<Status>>,
+        detector: Option<mpsc::Sender<Event>>,
+    ) -> (Self, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        (
+            Self {
+                tx,
+                budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
+                state,
+                detector,
+            },
+            rx,
+        )
+    }
+
+    fn observe(&self, event: Event) -> Received {
+        // Snapshot analysis alongside the incoming frame. Reading the latest
+        // detector state while draining a backlog would lose short bursts.
+        let mut state = self.state.lock().unwrap();
+        let received = Received {
+            utc: now(),
+            at: Instant::now(),
+            preview: state.preview_at,
+            motion: state.pending_motion.take(),
+            event,
+        };
+        if let Some(tx) = &self.detector {
+            if state.preview_lag {
+                state.preview_lag = tx.try_send(Event::Offline("lag")).is_err();
+            }
+            if !state.preview_lag {
+                state.preview_lag = tx.try_send(received.event.clone()).is_err();
+            }
+        }
+        received
+    }
+}
+
+impl source::Delivery for WriterInput {
+    async fn send(&self, event: Event) -> Result<(), ()> {
+        let bytes = match &event {
+            Event::Frame(frame) => frame.data.len() + frame.avcc.len(),
+            Event::Offline(_) => 0,
+        };
+        if bytes > QUEUE_BYTES {
+            return Err(());
+        }
+        let received = self.observe(event);
+        let budget = self
+            .budget
+            .clone()
+            .acquire_many_owned(bytes as u32)
+            .await
+            .map_err(|_| ())?;
+        self.tx.send((received, budget)).await.map_err(|_| ())
+    }
+
+    async fn closed(&self) {
+        self.tx.closed().await
     }
 }
 
@@ -451,7 +544,6 @@ struct Recorder {
     ring: VecDeque<Stamped>,
     buffered: usize,
     avcc: Bytes,
-    changes: watch::Receiver<Option<Instant>>,
     active: Option<(i64, Instant)>,
     gap: Option<(i64, &'static str)>,
     since: Instant,
@@ -459,18 +551,12 @@ struct Recorder {
     retry: Option<Instant>,
 }
 impl Recorder {
-    fn new(
-        config: Camera,
-        store: Arc<Store>,
-        feed: Feed,
-        changes: watch::Receiver<Option<Instant>>,
-    ) -> Self {
+    fn new(config: Camera, store: Arc<Store>, feed: Feed) -> Self {
         Self {
             config,
             detector: DetectorGuard::default(),
             store,
             feed,
-            changes,
             segment: None,
             ring: VecDeque::new(),
             buffered: 0,
@@ -494,19 +580,19 @@ impl Recorder {
         self.feed.state.lock().unwrap().recording = false;
         Ok(())
     }
-    fn clear_motion(&mut self) {
+    fn clear_motion(&mut self, t: i64) {
         if let Some((event, _)) = self.active.take() {
-            let _ = self.store.end_event(event, now());
+            let _ = self.store.end_event(event, t);
         }
     }
-    fn reset(&mut self) {
+    fn reset(&mut self, t: i64) {
         self.avcc = Bytes::new();
         self.anchor = None;
         self.detector = DetectorGuard::default();
         self.feed.state.lock().unwrap().detector_fallback = false;
         self.ring.clear();
         self.buffered = 0;
-        self.clear_motion();
+        self.clear_motion(t);
         let _ = self.feed.live.send(None);
     }
     fn gap(&mut self, kind: &'static str) {
@@ -519,7 +605,7 @@ impl Recorder {
             return;
         }
         if let Some((event, _)) = self.gap.take() {
-            let _ = self.store.end_event(event, now());
+            let _ = self.store.end_event(event, t);
         }
         if let Ok(event) = self.store.start_event(&self.config.id, kind, t) {
             self.gap = Some((event, kind));
@@ -530,42 +616,49 @@ impl Recorder {
             let _ = segment.finish(&self.store);
         }
         self.store.release(&self.config.id);
-        self.reset();
+        self.reset(now());
         self.gap("storage");
         self.feed.state.lock().unwrap().reason = Some("storage");
         self.retry = Some(Instant::now() + Duration::from_secs(5));
     }
-    fn handle(&mut self, event: Event) -> Result<()> {
+    fn handle(&mut self, received: Received) -> Result<()> {
+        let Received {
+            event,
+            utc: t,
+            at: arrival,
+            preview,
+            motion,
+        } = received;
         let frame = match event {
             Event::Frame(f) => f,
             Event::Offline(reason) => {
                 self.close()?;
-                self.reset();
+                self.reset(t);
                 self.feed.state.lock().unwrap().reason = Some(reason);
                 self.gap(match reason {
                     "stalled" | "frozen" | "waiting_key" | "missing_parameters" | "rtp_timeout" => {
                         "stalled"
                     }
                     "auth" => "auth",
+                    "backpressure" => "storage",
                     _ => "offline",
                 });
                 return Ok(());
             }
         };
-        let t = now();
         if self.retry.is_some_and(|d| Instant::now() < d) {
             return Ok(());
         }
         self.retry = None;
         if self.avcc != frame.avcc {
             self.close()?;
-            self.reset();
+            self.reset(t);
             if !frame.key {
                 return Ok(());
             }
             self.avcc = frame.avcc.clone();
             self.anchor = Some((frame.pts, t));
-            self.since = Instant::now();
+            self.since = arrival;
             self.store.online(&self.config.id, t)?;
             if let Some((event, _)) = self.gap.take() {
                 self.store.end_event(event, t)?;
@@ -599,34 +692,31 @@ impl Recorder {
             if self.config.mode == "motion" {
                 self.detector.update(
                     self.since,
-                    state.preview_at,
-                    Instant::now(),
+                    preview,
+                    arrival,
                     Duration::from_secs(u64::from(self.config.post)),
                 );
                 state.detector_fallback = !matches!(self.detector, DetectorGuard::Healthy);
-                if matches!(self.detector, DetectorGuard::Stale) {
+                if matches!(self.detector, DetectorGuard::Stale) && state.preview_at == preview {
                     state.detector_reason.get_or_insert("detector_timeout");
                 }
             }
         }
         let _ = self.feed.live.send(Some(stamp.frame.clone()));
-        if self.changes.has_changed().unwrap_or(false) {
-            let motion = *self.changes.borrow_and_update();
-            if let Some(trigger) = motion.filter(|m| *m >= self.since) {
-                let event = match self.active {
-                    Some((event, _)) => event,
-                    None => self.store.start_event(&self.config.id, "motion", t)?,
-                };
-                self.active = Some((
-                    event,
-                    trigger
-                        + Duration::from_secs(u64::from(self.config.post))
-                            .max(Duration::from_millis(750)),
-                ));
-            }
+        if let Some(trigger) = motion.filter(|m| *m >= self.since) {
+            let event = match self.active {
+                Some((event, _)) => event,
+                None => self.store.start_event(&self.config.id, "motion", t)?,
+            };
+            self.active = Some((
+                event,
+                trigger
+                    + Duration::from_secs(u64::from(self.config.post))
+                        .max(Duration::from_millis(750)),
+            ));
         }
-        if self.active.is_some_and(|(_, until)| Instant::now() > until) {
-            self.clear_motion();
+        if self.active.is_some_and(|(_, until)| arrival > until) {
+            self.clear_motion(t);
         }
         let wanted = self.config.mode == "continuous"
             || (self.config.mode == "motion"
@@ -719,10 +809,11 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn storage_retry_keeps_synced_fragments_and_creates_no_empty_parts() {
+    use crate::source::Delivery;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    async fn paused_camera() -> (tempfile::TempDir, Arc<Store>, Camera, Feed) {
         use crate::store::Endpoint;
-        use std::{fs, os::unix::fs::PermissionsExt};
 
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -750,19 +841,106 @@ mod tests {
         // Obtain a feed without starting a network worker.
         let saved = db.cameras().unwrap().remove(0);
         service.start(saved.clone()).await.unwrap();
+        service.shutdown().await;
+        assert!(service.start(saved.clone()).await.is_err());
         let feed = service.feeds.lock().unwrap()[&c.id].clone();
-        let mut recorder =
-            Recorder::new(c.clone(), db.clone(), feed.clone(), watch::channel(None).1);
-        let frame = |pts| {
-            Event::Frame(Frame {
-                data: vec![1; 600_000].into(),
-                avcc: Bytes::from_static(&[1, 66, 0, 10, 255, 225, 0, 2, 103, 1, 1, 0, 1, 104]),
-                width: 128,
-                height: 96,
-                key: pts == 0,
-                pts,
-            })
-        };
+        (dir, db, saved, feed)
+    }
+
+    fn picture(pts: i64, data: Bytes) -> Event {
+        Event::Frame(Frame {
+            data,
+            avcc: Bytes::from_static(&[1, 66, 0, 10, 255, 225, 0, 2, 103, 1, 1, 0, 1, 104]),
+            width: 128,
+            height: 96,
+            key: pts % 180_000 == 0,
+            pts,
+        })
+    }
+
+    #[tokio::test]
+    async fn writer_queue_bounds_bytes_and_frames_and_releases_cancelled_sends() {
+        use futures_util::FutureExt;
+        let (_dir, _db, _cam, feed) = paused_camera().await;
+        let (input, mut queue) = WriterInput::new(feed.state, None);
+        let large = picture(0, vec![0; QUEUE_BYTES / 2 - 14].into());
+        let tiny = picture(0, Bytes::from_static(&[1]));
+        input.send(large.clone()).await.unwrap();
+        input.send(large).await.unwrap();
+        assert_eq!(input.budget.available_permits(), 0);
+        assert!(input.send(tiny.clone()).now_or_never().is_none());
+        drop(queue.try_recv().unwrap());
+        drop(queue.try_recv().unwrap());
+        assert_eq!(input.budget.available_permits(), QUEUE_BYTES);
+
+        for _ in 0..QUEUE_FRAMES {
+            input.send(tiny.clone()).await.unwrap();
+        }
+        let left = input.budget.available_permits();
+        assert!(input.send(tiny.clone()).now_or_never().is_none());
+        assert_eq!(input.budget.available_permits(), left);
+        assert_eq!(queue.len(), QUEUE_FRAMES);
+        drop(queue);
+        assert_eq!(input.budget.available_permits(), QUEUE_BYTES);
+        assert!(input.send(tiny).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delayed_writer_preserves_motion_and_capture_timestamps() {
+        let (_dir, db, mut c, feed) = paused_camera().await;
+        c.mode = "motion".into();
+        c.pre = 1;
+        c.post = 1;
+        let (input, mut queue) = WriterInput::new(feed.state.clone(), None);
+        let mut writer = Recorder::new(c.clone(), db.clone(), feed.clone());
+        // Simulate an eight-second backlog with two isolated motion triggers.
+        // The writer does not observe the detector until both have finished.
+        let base = Instant::now() - Duration::from_secs(12);
+        let utc = now() - 12_000;
+        for n in 0..=16 {
+            let at = base + Duration::from_millis(n * 500);
+            {
+                let mut status = feed.state.lock().unwrap();
+                status.preview_at = Some(at);
+                if matches!(n, 2 | 10) {
+                    status.pending_motion = Some(at);
+                }
+            }
+            input
+                .send(picture(n as i64 * 45_000, Bytes::from_static(&[1])))
+                .await
+                .unwrap();
+        }
+        for n in 0..=16 {
+            let (mut item, _) = queue.try_recv().unwrap();
+            item.at = base + Duration::from_millis(n * 500);
+            item.utc = utc + n as i64 * 500;
+            writer.handle(item).unwrap();
+        }
+        assert!(writer.segment.is_none());
+        let events = db.events(&c.id, 0, i64::MAX).unwrap();
+        assert_eq!(events.len(), 2);
+        for (event, offset) in events.iter().rev().zip([1000, 5000]) {
+            assert_eq!(event.kind, "motion");
+            assert_eq!(event.start, utc + offset);
+            assert_eq!(event.end, Some(utc + offset + 1500));
+            let clip = db.clip(event.video.as_ref().unwrap()).unwrap().unwrap();
+            assert_eq!(clip.start, event.start - 1000);
+            assert!(clip.end >= event.end.unwrap());
+        }
+        assert_eq!(feed.state.lock().unwrap().last_frame, Some(utc + 8000));
+        writer
+            .handle(input.observe(Event::Offline("backpressure")))
+            .unwrap();
+        assert_eq!(feed.state.lock().unwrap().status, "storage");
+    }
+
+    #[tokio::test]
+    async fn storage_retry_keeps_synced_fragments_and_creates_no_empty_parts() {
+        let (_dir, db, c, feed) = paused_camera().await;
+        let mut recorder = Recorder::new(c.clone(), db.clone(), feed.clone());
+        let (input, _rx) = WriterInput::new(feed.state.clone(), None);
+        let frame = |pts| input.observe(picture(pts, vec![1; 600_000].into()));
         let parts = || {
             fs::read_dir(db.root.join("archive"))
                 .unwrap()
@@ -804,7 +982,7 @@ mod tests {
         // Increasing this camera's quota admits the next retry on the same
         // stream. No credential rewrite or service restart is necessary.
         db.set_camera_quota(&c.id, 3).unwrap();
-        assert!(db.cameras().unwrap().first() == Some(&saved));
+        assert!(db.cameras().unwrap().first() == Some(&c));
         recorder.retry = Some(Instant::now());
         recorder.handle(frame(0)).unwrap();
         recorder.handle(frame(162_000)).unwrap();

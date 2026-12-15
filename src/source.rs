@@ -87,9 +87,27 @@ pub fn is_hevc(config: &[u8]) -> bool {
     seen == 7 && arrays.is_empty()
 }
 
+#[derive(Clone)]
 pub enum Event {
     Frame(Frame),
     Offline(&'static str),
+}
+
+/// Direct delivery keeps the same cancellation and backpressure deadline for
+/// both RTSP clients. Only the archive writer needs a byte budget.
+pub trait Delivery: Send + Sync {
+    fn send(&self, event: Event) -> impl Future<Output = Result<(), ()>> + Send;
+    fn closed(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl Delivery for mpsc::Sender<Event> {
+    async fn send(&self, event: Event) -> Result<(), ()> {
+        self.send(event).await.map_err(|_| ())
+    }
+
+    async fn closed(&self) {
+        self.closed().await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -306,7 +324,7 @@ impl Watchdog {
 
 async fn receive(
     input: &Input,
-    tx: &mpsc::Sender<Event>,
+    tx: &impl Delivery,
     received: &mut bool,
 ) -> Result<(), &'static str> {
     let (mut stream, index) = connect(input).await?;
@@ -387,7 +405,7 @@ fn jitter() -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(0..=250))
 }
 
-async fn supervise(input: Input, tx: &mpsc::Sender<Event>, mut wake: watch::Receiver<u64>) {
+async fn supervise(input: Input, tx: &impl Delivery, mut wake: watch::Receiver<u64>) {
     let mut attempt = 0;
     let mut previous = None;
     let mut compatibility = false;
@@ -472,7 +490,7 @@ async fn supervise(input: Input, tx: &mpsc::Sender<Event>, mut wake: watch::Rece
 /// A network wake interrupts only a pending retry, never a healthy session.
 pub async fn run(
     input: Input,
-    tx: mpsc::Sender<Event>,
+    tx: impl Delivery,
     mut stop: watch::Receiver<bool>,
     wake: watch::Receiver<u64>,
 ) {

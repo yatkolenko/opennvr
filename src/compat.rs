@@ -15,7 +15,6 @@ use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::mpsc,
     time::{Instant, timeout, timeout_at},
 };
 use url::Url;
@@ -657,7 +656,11 @@ impl Video {
     }
 }
 
-pub async fn receive(input: &Input, tx: &mpsc::Sender<Event>, received: &mut bool) -> Result<()> {
+pub async fn receive(
+    input: &Input,
+    tx: &impl crate::source::Delivery,
+    received: &mut bool,
+) -> Result<()> {
     let url = Url::parse(&input.url).map_err(|_| "invalid")?;
     if !input.username.is_empty() || !input.password.is_empty() || !anonymous(&url) {
         return Err("invalid");
@@ -714,7 +717,7 @@ pub async fn receive(input: &Input, tx: &mpsc::Sender<Event>, received: &mut boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, sync::mpsc};
 
     const SPS: &str = "Z0LAC9oFB+hAAAADAEAAAAUjxQqo";
     const PPS: &str = "aM4PyA==";
