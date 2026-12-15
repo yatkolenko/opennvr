@@ -140,7 +140,7 @@ async fn offline(rx: &mut mpsc::Receiver<Event>) -> &'static str {
 }
 
 #[tokio::test]
-#[ignore = "requires python3 and ffmpeg with libx264, runs for about 35 seconds"]
+#[ignore = "requires python3 and ffmpeg with libx264, runs for about 45 seconds"]
 async fn recovers_from_synthetic_rtsp_interruptions() {
     let directory = tempfile::tempdir().unwrap();
     let mode = directory.path().join("mode");
@@ -167,8 +167,11 @@ async fn recovers_from_synthetic_rtsp_interruptions() {
     let worker = tokio::spawn(run(input, tx, stop, wake));
 
     assert_eq!(offline(&mut rx).await, "offline");
-    fs::write(&mode, "still").unwrap();
+    fs::write(&mode, "inter").unwrap();
     network.send(1).unwrap();
+    assert_eq!(offline(&mut rx).await, "stalled");
+    fs::write(&mode, "still").unwrap();
+    network.send(2).unwrap();
     let initial = frame(&mut rx).await;
     assert!(initial.key);
     assert_eq!((initial.width, initial.height), (320, 240));
@@ -204,5 +207,5 @@ async fn recovers_from_synthetic_rtsp_interruptions() {
         .unwrap();
     let counts: serde_json::Value = serde_json::from_slice(&fs::read(stats).unwrap()).unwrap();
     assert_eq!(counts["peak"], 1);
-    assert_eq!(counts["plays"], 14);
+    assert_eq!(counts["plays"], 15);
 }

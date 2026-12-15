@@ -156,11 +156,6 @@ async fn receive(
         if video.loss() != 0 {
             return Err("loss");
         }
-        let pts = video.timestamp().elapsed();
-        if !watchdog.observe(pts)? {
-            need_key = true;
-            continue;
-        }
         let key = video.is_random_access_point();
         // Wait for a clean random access point on join or parameter change.
         need_key |= video.has_new_parameters();
@@ -170,6 +165,13 @@ async fn receive(
         let Some(ParametersRef::Video(params)) = stream.streams()[index].parameters() else {
             continue;
         };
+        // Inter pictures before the first keyframe cannot be replayed and
+        // must not keep an otherwise unusable connection alive indefinitely.
+        let pts = video.timestamp().elapsed();
+        if !watchdog.observe(pts)? {
+            need_key = true;
+            continue;
+        }
         if need_key {
             avcc = Bytes::copy_from_slice(params.extra_data());
             need_key = false;

@@ -8,6 +8,7 @@ Write one word to the control file to select a mode:
 
 live        moving square with a visible two-digit frame number, 10 fps
 still       identical keyframes with advancing RTP timestamps
+inter       send only inter-predicted frames, never a random access point
 stall       leave TCP open and answer RTSP requests without sending video
 freeze      continue sending frames with a constant RTP timestamp
 down        drop current and future connections until the mode changes
@@ -137,6 +138,8 @@ class Fixture:
                 if mode != "freeze":
                     stamp += 90000 // FPS
                 group = self.frames[0 if mode == "still" else index % len(self.frames)]
+                if mode == "inter":
+                    group = self.frames[1 + index % (FPS - 1)]
                 for n, data in enumerate(group):
                     payload = 96 | (128 if n + 1 == len(group) else 0)
                     writer.write(struct.pack("!BBHBBHII", 36, 0, len(data) + 12, 128,
