@@ -78,9 +78,10 @@ struct Server {
     svc: Arc<Service>,
     sessions: Mutex<HashMap<String, Session>>,
     attempts: Mutex<VecDeque<Instant>>,
-    hashing: Semaphore,
+    hashing: Arc<Semaphore>,
+    storage: Arc<Semaphore>,
     preview: Arc<Semaphore>,
-    edit: tokio::sync::Mutex<()>,
+    edit: Arc<tokio::sync::Mutex<()>>,
     cookie: String,
 }
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -134,38 +135,72 @@ impl Server {
             .ok_or(Code::NOT_FOUND)
     }
 }
-async fn session(State(a): State<App>, h: HeaderMap) -> Api {
-    Ok(Json(match a.auth(&h) {
-        Ok(s) => s.view(),
-        Err(_) => json!({"user":null,"setup":a.setup()?,"csrf":""}),
-    }))
-}
-async fn hash(password: String) -> Api<String> {
+// A stalled volume must never occupy a Tokio network worker. Bound queued
+// disk work even when clients disconnect and retry before fsync completes.
+const STORAGE_JOBS: usize = 8;
+async fn storage<T: Send + 'static>(
+    a: &App,
+    job: impl FnOnce(&App) -> Api<T> + Send + 'static,
+) -> Api<T> {
+    let permit = a
+        .storage
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    let app = a.clone();
     tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map(|h| h.to_string())
-            .map_err(internal)
+        let _permit = permit;
+        job(&app)
     })
     .await
     .map_err(internal)?
 }
 
-async fn verify(password: String, digest: String) -> Api<()> {
-    let verified = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&digest).is_ok_and(|hash| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &hash)
-                .is_ok()
-        })
+// Serialize credential checks, issuance and changes through their final
+// side effects even if the request future is cancelled during a disk wait.
+async fn account<T: Send + 'static>(
+    a: &App,
+    authentication: bool,
+    job: impl FnOnce(&App) -> Api<T> + Send + 'static,
+) -> Api<T> {
+    let permit = if authentication {
+        a.limit()?;
+        Some(
+            a.hashing
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Code::TOO_MANY_REQUESTS)?,
+        )
+    } else {
+        None
+    };
+    let lock = a.edit.clone().lock_owned().await;
+    storage(a, move |a| {
+        let _lock = lock;
+        let _permit = permit;
+        job(a)
     })
     .await
-    .map_err(internal)?;
-    if verified {
-        Ok(())
-    } else {
-        Err(Code::FORBIDDEN)
-    }
+}
+
+async fn session(State(a): State<App>, h: HeaderMap) -> Api {
+    Ok(Json(match a.auth(&h) {
+        Ok(s) => s.view(),
+        Err(_) => json!({"user":null,"setup":storage(&a, |a| a.setup()).await?,"csrf":""}),
+    }))
+}
+fn hash(password: String) -> Api<String> {
+    Argon2::default()
+        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .map(|h| h.to_string())
+        .map_err(internal)
+}
+
+fn verify(password: String, digest: String) -> Api<()> {
+    let hash = PasswordHash::new(&digest).map_err(|_| Code::FORBIDDEN)?;
+    Argon2::default()
+        .verify_password(password.as_bytes(), &hash)
+        .map_err(|_| Code::FORBIDDEN)
 }
 
 #[derive(Deserialize)]
@@ -176,73 +211,67 @@ struct Login {
     token: Option<String>,
 }
 async fn setup(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
-    a.limit()?;
-    let _permit = a
-        .hashing
-        .try_acquire()
-        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    let _lock = a.edit.lock().await;
-    require(name_ok(&data.name) && password_ok(&data.password))?;
-    if !a.setup()? {
-        return Err(Code::CONFLICT);
-    }
-    let path = a.svc.store.root.join("setup.token");
-    let mut token = String::new();
-    private_file(&path)
-        .map_err(internal)?
-        .take(100)
-        .read_to_string(&mut token)
-        .map_err(internal)?;
-    if !valid_id(token.trim()) || data.token.as_deref() != Some(token.trim()) {
-        return Err(Code::FORBIDDEN);
-    }
-    let digest = hash(data.password).await?;
-    a.svc
-        .store
-        .conn()
-        .execute(
-            "INSERT INTO users VALUES(?,?,1,'[]')",
-            params![data.name, digest],
-        )
-        .map_err(internal)?;
-    let _ = std::fs::remove_file(path);
-    issue(&a, data.name, true, vec![])
+    account(&a, true, move |a| {
+        require(name_ok(&data.name) && password_ok(&data.password))?;
+        if !a.setup()? {
+            return Err(Code::CONFLICT);
+        }
+        let path = a.svc.store.root.join("setup.token");
+        let mut token = String::new();
+        private_file(&path)
+            .map_err(internal)?
+            .take(100)
+            .read_to_string(&mut token)
+            .map_err(internal)?;
+        if !valid_id(token.trim()) || data.token.as_deref() != Some(token.trim()) {
+            return Err(Code::FORBIDDEN);
+        }
+        let digest = hash(data.password)?;
+        a.svc
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO users VALUES(?,?,1,'[]')",
+                params![data.name, digest],
+            )
+            .map_err(internal)?;
+        let _ = std::fs::remove_file(path);
+        issue(a, data.name, true, vec![])
+    })
+    .await
 }
 async fn login(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
-    a.limit()?;
-    let _permit = a
-        .hashing
-        .try_acquire()
-        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    let _lock = a.edit.lock().await;
-    let user = a
-        .svc
-        .store
-        .conn()
-        .query_row(
-            "SELECT hash,admin,cameras FROM users WHERE name=?",
-            [&data.name],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+    account(&a, true, move |a| {
+        let user = a
+            .svc
+            .store
+            .conn()
+            .query_row(
+                "SELECT hash,admin,cameras FROM users WHERE name=?",
+                [&data.name],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((digest, admin, list)) = user else {
+            let _ = hash(data.password);
+            return Err(Code::FORBIDDEN);
+        };
+        verify(data.password, digest)?;
+        issue(
+            a,
+            data.name,
+            admin,
+            serde_json::from_str(&list).map_err(internal)?,
         )
-        .optional()
-        .map_err(internal)?;
-    let Some((digest, admin, list)) = user else {
-        let _ = hash(data.password).await;
-        return Err(Code::FORBIDDEN);
-    };
-    verify(data.password, digest).await?;
-    issue(
-        &a,
-        data.name,
-        admin,
-        serde_json::from_str(&list).map_err(internal)?,
-    )
+    })
+    .await
 }
 fn issue(a: &App, name: String, admin: bool, cameras: Vec<String>) -> Api<Response> {
     let mut sessions = a.sessions.lock().unwrap();
@@ -270,6 +299,7 @@ fn issue(a: &App, name: String, admin: bool, cameras: Vec<String>) -> Api<Respon
     Ok(response)
 }
 async fn logout(State(a): State<App>, h: HeaderMap) -> Api<Response> {
+    let _lock = a.edit.lock().await;
     a.edit(&h, false)?;
     a.sessions.lock().unwrap().remove(cookie(&h).unwrap());
     Ok((
@@ -294,82 +324,79 @@ async fn change_password(
     h: HeaderMap,
     Json(data): Json<ChangePassword>,
 ) -> Api {
-    let session = a.edit(&h, false)?;
-    let sid = cookie(&h).ok_or(Code::UNAUTHORIZED)?;
+    a.edit(&h, false)?;
     require(password_ok(&data.new_password))?;
-    a.limit()?;
-    let _permit = a
-        .hashing
-        .try_acquire()
-        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    // Login holds this same lock from reading the digest through issuing a
-    // cookie. Any login with the old password must finish before revocation.
-    let _lock = a.edit.lock().await;
-    a.auth(&h)?;
-    let digest: String = a
-        .svc
-        .store
-        .conn()
-        .query_row(
-            "SELECT hash FROM users WHERE name=?",
-            [&session.name],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(internal)?
-        .ok_or(Code::UNAUTHORIZED)?;
-    verify(data.current_password, digest.clone()).await?;
-    let replacement = hash(data.new_password).await?;
-    {
-        let db = a.svc.store.conn();
-        let mut sessions = a.sessions.lock().unwrap();
-        // Logout and expiration can occur while Argon2 runs. Check validity
-        // again and keep the session table locked across commit + revocation.
-        if !sessions.get(sid).is_some_and(|s| {
-            s.expires > Instant::now() && s.name == session.name && s.csrf == session.csrf
-        }) {
-            return Err(Code::UNAUTHORIZED);
-        }
-        let changed = db
-            .execute(
-                "UPDATE users SET hash=? WHERE name=? AND hash=?",
-                params![replacement, session.name, digest],
+    account(&a, true, move |a| {
+        let session = a.edit(&h, false)?;
+        let sid = cookie(&h).ok_or(Code::UNAUTHORIZED)?;
+        let digest: String = a
+            .svc
+            .store
+            .conn()
+            .query_row(
+                "SELECT hash FROM users WHERE name=?",
+                [&session.name],
+                |r| r.get(0),
             )
-            .map_err(internal)?;
-        if changed != 1 {
-            return Err(Code::UNAUTHORIZED);
+            .optional()
+            .map_err(internal)?
+            .ok_or(Code::UNAUTHORIZED)?;
+        verify(data.current_password, digest.clone())?;
+        let replacement = hash(data.new_password)?;
+        {
+            let db = a.svc.store.conn();
+            // Never hold the session table across a slow WAL commit. Account
+            // changes, login and logout share the edit guard above.
+            a.auth(&h)?;
+            let changed = db
+                .execute(
+                    "UPDATE users SET hash=? WHERE name=? AND hash=?",
+                    params![replacement, session.name, digest],
+                )
+                .map_err(internal)?;
+            if changed != 1 {
+                return Err(Code::UNAUTHORIZED);
+            }
+            a.sessions
+                .lock()
+                .unwrap()
+                .retain(|id, s| id == sid || s.name != session.name);
         }
-        sessions.retain(|id, s| id == sid || s.name != session.name);
-    }
-    if let Some(push) = &a.push {
-        push.revoke(&session.name);
-    }
-    ok()
+        if let Some(push) = &a.push {
+            push.revoke(&session.name);
+        }
+        ok()
+    })
+    .await
 }
 
 async fn users(State(a): State<App>, h: HeaderMap) -> Api {
-    if !a.auth(&h)?.admin {
-        return Err(Code::FORBIDDEN);
-    }
-    let db = a.svc.store.conn();
-    let mut query = db
-        .prepare("SELECT name,admin,cameras FROM users ORDER BY name")
-        .map_err(internal)?;
-    let mut users = vec![];
-    for row in query
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(internal)?
-    {
-        let (name, admin, cameras) = row.map_err(internal)?;
-        users.push(json!({"name":name,"admin":admin,"cameras":serde_json::from_str::<Vec<String>>(&cameras).map_err(internal)?}));
-    }
-    Ok(Json(Value::Array(users)))
+    storage(&a, move |a| {
+        if !a.auth(&h)?.admin {
+            return Err(Code::FORBIDDEN);
+        }
+        let db = a.svc.store.conn();
+        let mut query = db
+            .prepare("SELECT name,admin,cameras FROM users ORDER BY name")
+            .map_err(internal)?;
+        let mut users = vec![];
+        for row in query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(internal)?
+        {
+            let (name, admin, cameras) = row.map_err(internal)?;
+            let cameras = serde_json::from_str::<Vec<String>>(&cameras).map_err(internal)?;
+            users.push(json!({"name":name,"admin":admin,"cameras":cameras}));
+        }
+        Ok(Json(Value::Array(users)))
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -380,30 +407,41 @@ struct Viewer {
 }
 async fn viewer(State(a): State<App>, h: HeaderMap, Json(v): Json<Viewer>) -> Api {
     a.edit(&h, true)?;
-    let _lock = a.edit.lock().await;
-    require(
-        name_ok(&v.name)
-            && v.cameras.len() <= 64
-            && v.cameras
-                .iter()
-                .all(|id| a.svc.feeds.lock().unwrap().contains_key(id)),
-    )?;
-    let list = serde_json::to_string(&v.cameras).map_err(internal)?;
-    let changed=if v.password.is_empty(){
-        a.svc.store.conn().execute("UPDATE users SET cameras=? WHERE name=? AND admin=0",params![list,v.name])
-    }else{
-        require(password_ok(&v.password))?;
-        let digest=hash(v.password).await?;
-        a.svc.store.conn().execute("INSERT INTO users VALUES(?,?,0,?) ON CONFLICT(name) DO UPDATE SET hash=excluded.hash,cameras=excluded.cameras WHERE admin=0",params![v.name,digest,list])
-    }.map_err(internal)?;
-    if changed == 0 {
-        return Err(Code::CONFLICT);
-    }
-    a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
-    if let Some(push) = &a.push {
-        push.revoke(&v.name);
-    }
-    ok()
+    account(&a, false, move |a| {
+        a.edit(&h, true)?;
+        require(
+            name_ok(&v.name)
+                && v.cameras.len() <= 64
+                && v.cameras
+                    .iter()
+                    .all(|id| a.svc.feeds.lock().unwrap().contains_key(id)),
+        )?;
+        let list = serde_json::to_string(&v.cameras).map_err(internal)?;
+        let changed = if v.password.is_empty() {
+            a.svc.store.conn().execute(
+                "UPDATE users SET cameras=? WHERE name=? AND admin=0",
+                params![list, v.name],
+            )
+        } else {
+            require(password_ok(&v.password))?;
+            let digest = hash(v.password)?;
+            a.svc.store.conn().execute(
+                "INSERT INTO users VALUES(?,?,0,?) ON CONFLICT(name) DO UPDATE SET
+             hash=excluded.hash,cameras=excluded.cameras WHERE admin=0",
+                params![v.name, digest, list],
+            )
+        }
+        .map_err(internal)?;
+        if changed == 0 {
+            return Err(Code::CONFLICT);
+        }
+        a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
+        if let Some(push) = &a.push {
+            push.revoke(&v.name);
+        }
+        ok()
+    })
+    .await
 }
 #[derive(Deserialize)]
 struct Name {
@@ -411,42 +449,48 @@ struct Name {
 }
 async fn remove_user(State(a): State<App>, h: HeaderMap, Json(v): Json<Name>) -> Api {
     a.edit(&h, true)?;
-    let _lock = a.edit.lock().await;
-    require(
-        a.svc
-            .store
-            .conn()
-            .execute("DELETE FROM users WHERE name=? AND admin=0", [&v.name])
-            .map_err(internal)?
-            == 1,
-    )?;
-    a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
-    if let Some(push) = &a.push {
-        push.revoke(&v.name);
-    }
-    ok()
+    account(&a, false, move |a| {
+        a.edit(&h, true)?;
+        require(
+            a.svc
+                .store
+                .conn()
+                .execute("DELETE FROM users WHERE name=? AND admin=0", [&v.name])
+                .map_err(internal)?
+                == 1,
+        )?;
+        a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
+        if let Some(push) = &a.push {
+            push.revoke(&v.name);
+        }
+        ok()
+    })
+    .await
 }
 async fn cameras(State(a): State<App>, h: HeaderMap) -> Api {
-    let s = a.auth(&h)?;
-    let mut list = Vec::new();
-    let usage = a.svc.store.camera_usage().map_err(internal)?;
-    for cam in a.svc.store.cameras().map_err(internal)? {
-        if !s.sees(&cam.id) {
-            continue;
+    storage(&a, move |a| {
+        let s = a.auth(&h)?;
+        let mut list = Vec::new();
+        let usage = a.svc.store.camera_usage().map_err(internal)?;
+        for cam in a.svc.store.cameras().map_err(internal)? {
+            if !s.sees(&cam.id) {
+                continue;
+            }
+            let mut item = if let Some(feed) = a.svc.feeds.lock().unwrap().get(&cam.id) {
+                json!(*feed.state.lock().unwrap())
+            } else {
+                let mut item = json!(cam);
+                item["status"] = json!("storage");
+                item
+            };
+            let (quota, used) = usage.get(&cam.id).copied().unwrap_or_default();
+            item["quota_mb"] = json!(quota / crate::store::MB);
+            item["used_mb"] = json!(used as f64 / crate::store::MB as f64);
+            list.push(item);
         }
-        let mut item = if let Some(feed) = a.svc.feeds.lock().unwrap().get(&cam.id) {
-            json!(*feed.state.lock().unwrap())
-        } else {
-            let mut item = json!(cam);
-            item["status"] = json!("storage");
-            item
-        };
-        let (quota, used) = usage.get(&cam.id).copied().unwrap_or_default();
-        item["quota_mb"] = json!(quota / crate::store::MB);
-        item["used_mb"] = json!(used as f64 / crate::store::MB as f64);
-        list.push(item);
-    }
-    Ok(Json(Value::Array(list)))
+        Ok(Json(Value::Array(list)))
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -481,7 +525,6 @@ fn rtsp(s: &str) -> bool {
 }
 async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit>) -> Api {
     a.edit(&h, true)?;
-    let _lock = a.edit.lock().await;
     require(
         name_ok(&data.name)
             && matches!(data.mode.as_str(), "motion" | "continuous" | "off")
@@ -498,76 +541,108 @@ async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit
                 (3..=128).contains(&z.len()) && z.iter().flatten().all(|v| (0.0..=1.0).contains(v))
             }),
     )?;
-    let store = &a.svc.store;
-    let all = store.cameras().map_err(internal)?;
-    let (cid, mut ep, current) = if let Some(cid) = data.id {
-        let c = all.iter().find(|c| c.id == cid).ok_or(Code::NOT_FOUND)?;
-        (cid, store.endpoint(c).map_err(internal)?, Some(c))
-    } else {
-        require(all.len() < 64)?;
-        (id(), Endpoint::default(), None)
-    };
-    let endpoint_changed = data.url.as_ref().is_some_and(|s| s != &ep.url)
-        || data.sub_url.as_ref().is_some_and(|s| s != &ep.sub_url)
-        || data.username.as_ref().is_some_and(|s| s != &ep.username)
-        || data.password.as_ref().is_some_and(|s| s != &ep.password);
-    if let Some(url) = data.url {
-        ep.url = url
-    }
-    if let Some(url) = data.sub_url {
-        ep.sub_url = url
-    }
-    if let Some(name) = data.username {
-        ep.username = name
-    }
-    if let Some(password) = data.password {
-        ep.password = password
-    }
-    require(
-        rtsp(&ep.url)
-            && (ep.sub_url.is_empty() || rtsp(&ep.sub_url))
-            && ep.username.len() <= 512
-            && ep.password.len() <= 1024,
-    )?;
-    let c = Camera {
-        id: cid.clone(),
-        name: data.name,
-        mode: data.mode,
-        paused: data.paused,
-        zones: data.zones,
-        sensitivity: data.sensitivity,
-        pre: data.pre,
-        post: data.post,
-        days: data.days,
-        priority: data.priority,
-        secret: current.map(|c| c.secret.clone()).unwrap_or_default(),
-    };
-    if let Some(quota) = data.quota_mb
-        && current == Some(&c)
-        && !endpoint_changed
-        && a.svc.feeds.lock().unwrap().contains_key(&cid)
-    {
-        // The active writer reads the cap before every write. Changing only
-        // this setting must not close a segment or interrupt the RTSP session.
-        store.set_camera_quota(&cid, quota).map_err(internal)?;
-    } else {
-        store
-            .save_camera(&c, &ep, data.quota_mb)
-            .map_err(internal)?;
-        let saved = store
-            .cameras()
-            .map_err(internal)?
-            .into_iter()
-            .find(|c| c.id == cid)
-            .ok_or(Code::INTERNAL_SERVER_ERROR)?;
+    finish_edit(&a, apply_camera(a.clone(), h, data)).await
+}
+
+// Before the lock is acquired the request may be cancelled freely. Once a
+// save starts, finish applying it under the same lock even if the HTTP
+// client disconnects while the disk worker is busy.
+async fn finish_edit(a: &App, job: impl Future<Output = Api> + Send + 'static) -> Api {
+    let lock = a.edit.clone().lock_owned().await;
+    tokio::spawn(async move {
+        let _lock = lock;
+        job.await
+    })
+    .await
+    .map_err(internal)?
+}
+
+async fn apply_camera(a: App, h: HeaderMap, data: Edit) -> Api {
+    let quota = data.quota_mb;
+    let (cid, saved) = storage(&a, move |a| {
+        a.edit(&h, true)?;
+        let store = &a.svc.store;
+        let all = store.cameras().map_err(internal)?;
+        let (cid, mut ep, current) = if let Some(cid) = data.id {
+            let c = all.iter().find(|c| c.id == cid).ok_or(Code::NOT_FOUND)?;
+            (cid, store.endpoint(c).map_err(internal)?, Some(c))
+        } else {
+            require(all.len() < 64)?;
+            (id(), Endpoint::default(), None)
+        };
+        let endpoint_changed = data.url.as_ref().is_some_and(|s| s != &ep.url)
+            || data.sub_url.as_ref().is_some_and(|s| s != &ep.sub_url)
+            || data.username.as_ref().is_some_and(|s| s != &ep.username)
+            || data.password.as_ref().is_some_and(|s| s != &ep.password);
+        if let Some(url) = data.url {
+            ep.url = url
+        }
+        if let Some(url) = data.sub_url {
+            ep.sub_url = url
+        }
+        if let Some(name) = data.username {
+            ep.username = name
+        }
+        if let Some(password) = data.password {
+            ep.password = password
+        }
+        require(
+            rtsp(&ep.url)
+                && (ep.sub_url.is_empty() || rtsp(&ep.sub_url))
+                && ep.username.len() <= 512
+                && ep.password.len() <= 1024,
+        )?;
+        let c = Camera {
+            id: cid.clone(),
+            name: data.name,
+            mode: data.mode,
+            paused: data.paused,
+            zones: data.zones,
+            sensitivity: data.sensitivity,
+            pre: data.pre,
+            post: data.post,
+            days: data.days,
+            priority: data.priority,
+            secret: current.map(|c| c.secret.clone()).unwrap_or_default(),
+        };
+        let saved = if let Some(quota) = data.quota_mb
+            && current == Some(&c)
+            && !endpoint_changed
+            && a.svc.feeds.lock().unwrap().contains_key(&cid)
+        {
+            // The active writer reads the cap before every write. Changing only
+            // this setting must not close a segment or interrupt the RTSP session.
+            store.set_camera_quota(&cid, quota).map_err(internal)?;
+            None
+        } else {
+            store
+                .save_camera(&c, &ep, data.quota_mb)
+                .map_err(internal)?;
+            let saved = store
+                .cameras()
+                .map_err(internal)?
+                .into_iter()
+                .find(|c| c.id == cid)
+                .ok_or(Code::INTERNAL_SERVER_ERROR)?;
+            Some(saved)
+        };
+        Ok((cid, saved))
+    })
+    .await?;
+    if let Some(saved) = saved {
         a.svc.start(saved).await.map_err(internal)?;
     }
-    if data.quota_mb.is_some_and(|n| n > 0) {
-        let store = store.clone();
+    if quota.is_some_and(|n| n > 0) {
+        let app = a.clone();
         let camera = cid.clone();
-        // Paused cameras have no active writer to run local rotation.
-        tokio::task::spawn_blocking(move || {
-            if store.maintain_camera(&camera).is_err() {
+        // The maintenance loop retries if the disk queue is full.
+        tokio::spawn(async move {
+            if storage(&app, move |a| {
+                a.svc.store.maintain_camera(&camera).map_err(internal)
+            })
+            .await
+            .is_err()
+            {
                 eprintln!("archive: camera rotation will retry");
             }
         });
@@ -608,50 +683,64 @@ impl Range {
     }
 }
 async fn archive(State(a): State<App>, h: HeaderMap, Query(q): Query<Range>) -> Api {
-    q.check(&a, &h)?;
-    Ok(Json(json!(
-        a.svc
-            .store
-            .clips(&q.camera, q.from, q.to)
-            .map_err(internal)?
-    )))
+    storage(&a, move |a| {
+        q.check(a, &h)?;
+        Ok(Json(json!(
+            a.svc
+                .store
+                .clips(&q.camera, q.from, q.to)
+                .map_err(internal)?
+        )))
+    })
+    .await
 }
 async fn events(State(a): State<App>, h: HeaderMap, Query(q): Query<Range>) -> Api {
-    q.check(&a, &h)?;
-    Ok(Json(json!(
-        a.svc
-            .store
-            .events(&q.camera, q.from, q.to)
-            .map_err(internal)?
-    )))
+    storage(&a, move |a| {
+        q.check(a, &h)?;
+        Ok(Json(json!(
+            a.svc
+                .store
+                .events(&q.camera, q.from, q.to)
+                .map_err(internal)?
+        )))
+    })
+    .await
 }
 async fn notifications(State(a): State<App>, h: HeaderMap) -> Api {
-    let user = a.auth(&h)?;
-    let mut list = Vec::new();
-    for cam in a.svc.store.cameras().map_err(internal)? {
-        if user.sees(&cam.id) {
-            list.extend(
-                a.svc
-                    .store
-                    .events(&cam.id, now() - 86400000, now() + 1)
-                    .map_err(internal)?,
-            );
+    storage(&a, move |a| {
+        let user = a.auth(&h)?;
+        let mut list = Vec::new();
+        for cam in a.svc.store.cameras().map_err(internal)? {
+            if user.sees(&cam.id) {
+                list.extend(
+                    a.svc
+                        .store
+                        .events(&cam.id, now() - 86400000, now() + 1)
+                        .map_err(internal)?,
+                );
+            }
         }
-    }
-    list.sort_unstable_by_key(|e| std::cmp::Reverse(e.start));
-    list.truncate(128);
-    Ok(Json(json!(list)))
+        list.sort_unstable_by_key(|e| std::cmp::Reverse(e.start));
+        list.truncate(128);
+        Ok(Json(json!(list)))
+    })
+    .await
 }
 async fn video(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Api<Response> {
     let s = a.auth(&h)?;
-    let c = a
-        .svc
-        .store
-        .clip(&id)
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
-    s.allow(&c.camera)?;
-    let file = a.svc.store.file(&c).map_err(|_| Code::NOT_FOUND)?;
+    let (cam, file) = storage(&a, move |a| {
+        let c = a
+            .svc
+            .store
+            .clip(&id)
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+        s.allow(&c.camera)?;
+        let file = a.svc.store.file(&c).map_err(|_| Code::NOT_FOUND)?;
+        Ok((c.camera, file))
+    })
+    .await?;
+    a.auth(&h)?.allow(&cam)?;
     Ok(stream::video(file, h).await)
 }
 #[derive(Deserialize)]
@@ -666,28 +755,28 @@ async fn video_snapshot(
     Query(q): Query<Position>,
 ) -> Api<Response> {
     let s = a.auth(&h)?;
-    let clip = a
-        .svc
-        .store
-        .clip(&id)
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
-    s.allow(&clip.camera)?;
-    require(q.at <= clip.end.abs_diff(clip.start))?;
     // Keep the permit with the CPU work even if a browser abandons a seek.
     let permit = a
         .preview
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    let file = a.svc.store.file(&clip).map_err(|_| Code::NOT_FOUND)?;
-    let (offset, image) = tokio::task::spawn_blocking(move || {
+    let (clip, offset, image) = storage(&a, move |a| {
         let _permit = permit;
-        crate::media::snapshot(file, q.at)
+        let clip = a
+            .svc
+            .store
+            .clip(&id)
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+        s.allow(&clip.camera)?;
+        require(q.at <= clip.end.abs_diff(clip.start))?;
+        let file = a.svc.store.file(&clip).map_err(|_| Code::NOT_FOUND)?;
+        let (offset, image) =
+            crate::media::snapshot(file, q.at).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        Ok((clip, offset, image))
     })
-    .await
-    .map_err(internal)?
-    .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    .await?;
     a.auth(&h)?.allow(&clip.camera)?;
     let time = clip.start.saturating_add(offset as i64);
     Ok((
@@ -710,20 +799,23 @@ async fn protect(
     Path(id): Path<String>,
     Json(data): Json<Protect>,
 ) -> Api {
-    a.edit(&h, true)?;
-    if a.svc
-        .store
-        .conn()
-        .execute(
-            "UPDATE clips SET protected=? WHERE id=?",
-            params![data.protected, id],
-        )
-        .map_err(internal)?
-        == 0
-    {
-        return Err(Code::NOT_FOUND);
-    }
-    ok()
+    storage(&a, move |a| {
+        a.edit(&h, true)?;
+        if a.svc
+            .store
+            .conn()
+            .execute(
+                "UPDATE clips SET protected=? WHERE id=?",
+                params![data.protected, id],
+            )
+            .map_err(internal)?
+            == 0
+        {
+            return Err(Code::NOT_FOUND);
+        }
+        ok()
+    })
+    .await
 }
 fn resident_kib() -> Option<u64> {
     std::fs::read_to_string("/proc/self/status")
@@ -739,16 +831,21 @@ fn resident_kib() -> Option<u64> {
 }
 
 async fn system(State(a): State<App>, h: HeaderMap) -> Api {
-    if !a.auth(&h)?.admin {
-        return Err(Code::FORBIDDEN);
-    }
-    let store = &a.svc.store;
-    let (quota, reserve, used) = store.usage().map_err(internal)?;
-    Ok(Json(
-        json!({"quota_mb":quota/1000000,"reserve_mb":reserve/1000000,"used_mb":used as f64 / crate::store::MB as f64,
-        "free_mb":store.free().unwrap_or(0)/1000000,"ready":store.ready(),"version":env!("CARGO_PKG_VERSION"),
-        "resident_kib":resident_kib(),"hevc":cfg!(feature="hevc"),"uptime":a.svc.started.elapsed().as_secs()}),
-    ))
+    storage(&a, move |a| {
+        if !a.auth(&h)?.admin {
+            return Err(Code::FORBIDDEN);
+        }
+        let store = &a.svc.store;
+        let (quota, reserve, used) = store.usage().map_err(internal)?;
+        Ok(Json(json!({
+            "quota_mb":quota/1000000,"reserve_mb":reserve/1000000,
+            "used_mb":used as f64 / crate::store::MB as f64,
+            "free_mb":store.free().unwrap_or(0)/1000000,"ready":store.ready(),
+            "version":env!("CARGO_PKG_VERSION"),"resident_kib":resident_kib(),
+            "hevc":cfg!(feature="hevc"),"uptime":a.svc.started.elapsed().as_secs()
+        })))
+    })
+    .await
 }
 #[derive(Deserialize)]
 struct Limits {
@@ -756,19 +853,23 @@ struct Limits {
     reserve_mb: i64,
 }
 async fn limits(State(a): State<App>, h: HeaderMap, Json(q): Json<Limits>) -> Api {
-    a.edit(&h, true)?;
-    require(
-        (1..=1_000_000_000).contains(&q.quota_mb) && (0..=1_000_000_000).contains(&q.reserve_mb),
-    )?;
-    a.svc
-        .store
-        .conn()
-        .execute(
-            "UPDATE limits SET quota=?,reserve=?",
-            params![q.quota_mb * 1000000, q.reserve_mb * 1000000],
-        )
-        .map_err(internal)?;
-    ok()
+    storage(&a, move |a| {
+        a.edit(&h, true)?;
+        require(
+            (1..=1_000_000_000).contains(&q.quota_mb)
+                && (0..=1_000_000_000).contains(&q.reserve_mb),
+        )?;
+        a.svc
+            .store
+            .conn()
+            .execute(
+                "UPDATE limits SET quota=?,reserve=?",
+                params![q.quota_mb * 1000000, q.reserve_mb * 1000000],
+            )
+            .map_err(internal)?;
+        ok()
+    })
+    .await
 }
 async fn headers(req: Request, next: Next) -> Response {
     if req
@@ -805,6 +906,18 @@ async fn push_update(
     h: HeaderMap,
     Json(data): Json<crate::push::Command>,
 ) -> Api {
+    // Test delivery checks the current account and can wait for an external
+    // service. Keep that network wait outside the account edit lock.
+    if matches!(data, crate::push::Command::Test { .. }) {
+        return apply_push(a, h, data).await;
+    }
+    // A queued subscription must not bind to a replacement account after
+    // a password change or deletion has revoked the original session.
+    a.edit(&h, false)?;
+    finish_edit(&a, apply_push(a.clone(), h, data)).await
+}
+
+async fn apply_push(a: App, h: HeaderMap, data: crate::push::Command) -> Api {
     let session = a.edit(&h, false)?;
     a.push
         .as_ref()
@@ -813,7 +926,7 @@ async fn push_update(
         .await
         .map(Json)
 }
-pub fn router(svc: Arc<Service>, secure: bool) -> Router {
+fn server(svc: Arc<Service>, secure: bool) -> App {
     let cookie = if secure {
         // Login, setup and logout are siblings under api/. Let the browser
         // derive the path from the external URL, before proxy rewriting.
@@ -822,16 +935,21 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
     } else {
         "Path=/; HttpOnly; SameSite=Strict"
     };
-    let app = Arc::new(Server {
+    Arc::new(Server {
         push: crate::push::Push::start(svc.store.clone()).ok(),
         svc,
         sessions: Default::default(),
         attempts: Default::default(),
-        hashing: Semaphore::new(2),
+        hashing: Arc::new(Semaphore::new(2)),
+        storage: Arc::new(Semaphore::new(STORAGE_JOBS)),
         preview: Arc::new(Semaphore::new(1)),
         edit: Default::default(),
         cookie: cookie.into(),
-    });
+    })
+}
+
+pub fn router(svc: Arc<Service>, secure: bool) -> Router {
+    let app = server(svc, secure);
     Router::new()
         .route("/api/session", get(session))
         .route("/api/setup", post(setup))
@@ -876,5 +994,196 @@ async fn asset(req: Request) -> Response {
         "/icon.svg" => file!("icon.svg", "image/svg+xml"),
         "/manifest.webmanifest" => file!("manifest.webmanifest", "application/manifest+json"),
         _ => Code::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        source::{self, Event, Input},
+        store::Store,
+    };
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::{Child, Command, Stdio},
+    };
+    use tokio::{
+        sync::{mpsc, oneshot, watch},
+        time::timeout,
+    };
+
+    struct Fixture(Child);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn authorized() -> (tempfile::TempDir, App, HeaderMap) {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let db = Arc::new(Store::open(dir.path()).unwrap());
+        let app = server(Arc::new(Service::new(db)), false);
+        assert!(app.push.is_some());
+        let mut h = HeaderMap::new();
+        let issued = issue(&app, "synthetic".into(), true, vec![]).unwrap();
+        h.insert(header::COOKIE, issued.headers()[header::SET_COOKIE].clone());
+
+        h.insert("X-CSRF", app.auth(&h).unwrap().csrf.parse().unwrap());
+        (dir, app, h)
+    }
+
+    async fn stall_database(
+        app: &App,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+        let db = app.svc.store.clone();
+        // Hold the real mutex used for a WAL commit. A wall-clock watchdog
+        // releases it on regression even if the current Tokio thread hangs.
+        let (locked, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _guard = db.conn();
+            locked.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(12)).is_ok()
+        });
+        ready.await.unwrap();
+        (release, writer)
+    }
+
+    #[tokio::test]
+    async fn revoked_session_cannot_change_queued_push_subscription() {
+        let (_dir, app, headers) = authorized();
+        let edit = app.edit.lock().await;
+        let mut request = std::pin::pin!(push_update(
+            State(app.clone()),
+            headers,
+            Json(crate::push::Command::Unsubscribe { id: id() }),
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        app.sessions.lock().unwrap().clear();
+        drop(edit);
+        assert_eq!(request.await.unwrap_err(), Code::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn disconnected_camera_edit_still_applies_the_committed_settings() {
+        let (_dir, app, headers) = authorized();
+        let data = serde_json::from_value(json!({
+            "name":"Synthetic", "mode":"continuous", "paused":true,
+            "url":"rtsp://camera.invalid/stream", "zones":[],
+            "sensitivity":50, "pre":1, "post":1, "priority":1, "days":0
+        }))
+        .unwrap();
+        let (release, writer) = stall_database(&app).await;
+        let request = tokio::spawn(update_camera(State(app.clone()), headers, Json(data)));
+        timeout(Duration::from_secs(3), async {
+            while app.storage.available_permits() == STORAGE_JOBS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert!(writer.join().unwrap());
+        let _edit = timeout(Duration::from_secs(5), app.edit.lock())
+            .await
+            .unwrap();
+        let saved = app.svc.store.cameras().unwrap();
+        assert_eq!(saved.len(), 1);
+        let feed = app.svc.feeds.lock().unwrap()[&saved[0].id].clone();
+        let state = feed.state.lock().unwrap();
+        assert!(state.config == saved[0]);
+        assert_eq!(state.status, "paused");
+    }
+
+    // One network worker makes even a single synchronous DB wait observable.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires python3 and ffmpeg with libx264"]
+    async fn a_stalled_index_does_not_stop_rtsp_timers_or_active_sessions() {
+        let (_dir, app, h) = authorized();
+        let mut camera = Fixture(
+            Command::new("python3")
+                .args(["tests/rtsp_fixture.py", "--port", "0"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(camera.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port: u16 = line.trim().parse().unwrap();
+        let input = Input {
+            url: format!("rtsp://127.0.0.1:{port}/stream"),
+            username: String::new(),
+            password: String::new(),
+        };
+
+        let (release, writer) = stall_database(&app).await;
+        let login = tokio::spawn(login(
+            State(app.clone()),
+            Json(Login {
+                name: "synthetic".into(),
+                password: id(),
+                token: None,
+            }),
+        ));
+        let mut readers: Vec<_> = (1..STORAGE_JOBS)
+            .map(|_| tokio::spawn(cameras(State(app.clone()), h.clone())))
+            .collect();
+        timeout(Duration::from_secs(3), async {
+            while app.storage.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Cancelled HTTP clients still count until their disk job finishes.
+        readers.pop().unwrap().abort();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            system(State(app.clone()), h.clone()).await.unwrap_err(),
+            Code::SERVICE_UNAVAILABLE
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let (stop, stop_rx) = watch::channel(false);
+        let (_network, wake) = watch::channel(0);
+        let input_task = tokio::spawn(source::run(input, tx, stop_rx, wake));
+        // Cover the push cursor's scheduled two-second poll as well.
+        timeout(Duration::from_secs(7), async {
+            let timer = tokio::spawn(tokio::time::sleep(Duration::from_millis(100)));
+            for n in 0..26 {
+                let Some(Event::Frame(frame)) = rx.recv().await else {
+                    panic!("stream interrupted while SQLite is busy");
+                };
+                assert_eq!(frame.pts, n * 9000);
+            }
+            assert!(timer.is_finished());
+            assert!(
+                session(State(app.clone()), h).await.unwrap().0["user"]["admin"]
+                    .as_bool()
+                    .unwrap()
+            );
+        })
+        .await
+        .unwrap();
+        assert!(!writer.is_finished());
+        release.send(()).unwrap();
+        assert!(writer.join().unwrap());
+        stop.send(true).unwrap();
+        input_task.await.unwrap();
+        for r in readers {
+            assert!(r.await.unwrap().is_ok());
+        }
+        assert_eq!(login.await.unwrap().unwrap_err(), Code::FORBIDDEN);
     }
 }

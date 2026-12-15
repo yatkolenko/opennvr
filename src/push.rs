@@ -177,6 +177,7 @@ struct Inner {
     cipher: XChaCha20Poly1305,
     devices: Mutex<Vec<Device>>,
     tests: Mutex<VecDeque<Instant>>,
+    storage: Arc<tokio::sync::Semaphore>,
 }
 
 impl Push {
@@ -197,73 +198,90 @@ impl Push {
 
     pub async fn update(&self, user: &str, command: Command) -> Result<Value, Code> {
         let inner = &self.0;
+        let user = user.to_owned();
         match command {
             Command::Subscribe(settings) => {
-                if !settings.valid() {
-                    return Err(Code::BAD_REQUEST);
-                }
-                let identity =
-                    account(&inner.store, user, &settings.cameras).ok_or(Code::FORBIDDEN)?;
-                let mut devices = inner.devices.lock().unwrap();
-                let mut next = devices.clone();
-                let sub = &settings.subscription;
-                let mut device_id = id();
-                if let Some(old) = next
-                    .iter()
-                    .find(|d| d.settings.subscription.endpoint == sub.endpoint)
-                {
-                    if old.settings.subscription.keys != sub.keys {
-                        return Err(Code::CONFLICT);
-                    }
-                    if old.owner == user && old.account == identity {
-                        if old.settings == *settings {
-                            return Ok(json!({"id":old.id}));
+                inner
+                    .blocking(move |inner| {
+                        let user = user.as_str();
+                        if !settings.valid() {
+                            return Err(Code::BAD_REQUEST);
                         }
-                        device_id.clone_from(&old.id);
-                    }
-                }
-                next.retain(|d| d.settings.subscription.endpoint != sub.endpoint);
-                if next.len() >= MAX_DEVICES || next.iter().filter(|d| d.owner == user).count() >= 8
-                {
-                    return Err(Code::TOO_MANY_REQUESTS);
-                }
-                next.push(Device {
-                    id: device_id.clone(),
-                    owner: user.into(),
-                    account: identity,
-                    since: now(),
-                    settings: *settings,
-                });
-                inner.save(&next).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-                *devices = next;
-                Ok(json!({"id":device_id}))
+                        let identity = account(&inner.store, user, &settings.cameras)
+                            .ok_or(Code::FORBIDDEN)?;
+                        let mut devices = inner.devices.lock().unwrap();
+                        let mut next = devices.clone();
+                        let sub = &settings.subscription;
+                        let mut device_id = id();
+                        if let Some(old) = next
+                            .iter()
+                            .find(|d| d.settings.subscription.endpoint == sub.endpoint)
+                        {
+                            if old.settings.subscription.keys != sub.keys {
+                                return Err(Code::CONFLICT);
+                            }
+                            if old.owner == user && old.account == identity {
+                                if old.settings == *settings {
+                                    return Ok(json!({"id":old.id}));
+                                }
+                                device_id.clone_from(&old.id);
+                            }
+                        }
+                        next.retain(|d| d.settings.subscription.endpoint != sub.endpoint);
+                        if next.len() >= MAX_DEVICES
+                            || next.iter().filter(|d| d.owner == user).count() >= 8
+                        {
+                            return Err(Code::TOO_MANY_REQUESTS);
+                        }
+                        next.push(Device {
+                            id: device_id.clone(),
+                            owner: user.into(),
+                            account: identity,
+                            since: now(),
+                            settings: *settings,
+                        });
+                        inner.save(&next).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+                        *devices = next;
+                        Ok(json!({"id":device_id}))
+                    })
+                    .await
             }
             Command::Unsubscribe { id } => {
-                if !inner
-                    .remove(user, Some(&id))
-                    .map_err(|_| Code::SERVICE_UNAVAILABLE)?
-                {
-                    return Err(Code::NOT_FOUND);
-                }
-                Ok(json!({}))
+                inner
+                    .blocking(move |inner| {
+                        let user = user.as_str();
+                        if !inner
+                            .remove(user, Some(&id))
+                            .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+                        {
+                            return Err(Code::NOT_FOUND);
+                        }
+                        Ok(json!({}))
+                    })
+                    .await
             }
             Command::Test { id } => {
                 let device = inner
-                    .devices
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|d| d.id == id && d.owner == user)
-                    .cloned()
-                    .ok_or(Code::NOT_FOUND)?;
-                {
-                    let mut recent = inner.tests.lock().unwrap();
-                    recent.retain(|t| t.elapsed() < Duration::from_secs(60));
-                    if recent.len() >= 8 {
-                        return Err(Code::TOO_MANY_REQUESTS);
-                    }
-                    recent.push_back(Instant::now());
-                }
+                    .blocking(move |inner| {
+                        let device = inner
+                            .devices
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|d| d.id == id && d.owner == user)
+                            .cloned()
+                            .ok_or(Code::NOT_FOUND)?;
+                        {
+                            let mut recent = inner.tests.lock().unwrap();
+                            recent.retain(|t| t.elapsed() < Duration::from_secs(60));
+                            if recent.len() >= 8 {
+                                return Err(Code::TOO_MANY_REQUESTS);
+                            }
+                            recent.push_back(Instant::now());
+                        }
+                        Ok(device)
+                    })
+                    .await?;
                 match inner.send(&device, json!({"kind":"test"}), 30).await {
                     Delivery::Sent => Ok(json!({})),
                     Delivery::Gone => Err(Code::NOT_FOUND),
@@ -275,6 +293,26 @@ impl Push {
 }
 
 impl Inner {
+    // Limit subscription changes and delivery checks independently of video
+    // recording. A failed or slow push service must not consume API slots.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: impl FnOnce(&Self) -> Result<T, Code> + Send + 'static,
+    ) -> Result<T, Code> {
+        let permit = self
+            .storage
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job(&inner)
+        })
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+    }
+
     fn load(store: Arc<Store>) -> Result<Self> {
         let mut key = Vec::new();
         private_file(&store.root.join("device.key"))?
@@ -329,6 +367,7 @@ impl Inner {
             cipher,
             devices: Mutex::new(devices),
             tests: Mutex::default(),
+            storage: Arc::new(tokio::sync::Semaphore::new(4)),
         })
     }
 
@@ -372,12 +411,20 @@ impl Inner {
         Ok(true)
     }
 
-    async fn send(&self, device: &Device, body: Value, ttl: u64) -> Delivery {
-        if !self.devices.lock().unwrap().iter().any(|d| d == device)
-            || account(&self.store, &device.owner, &device.settings.cameras).as_ref()
-                != Some(&device.account)
-        {
-            return Delivery::Gone;
+    async fn send(self: &Arc<Self>, device: &Device, body: Value, ttl: u64) -> Delivery {
+        let expected = device.clone();
+        let valid = self
+            .blocking(move |inner| {
+                let registered = inner.devices.lock().unwrap().iter().any(|d| d == &expected);
+                Ok(registered
+                    && account(&inner.store, &expected.owner, &expected.settings.cameras).as_ref()
+                        == Some(&expected.account))
+            })
+            .await;
+        match valid {
+            Ok(true) => {}
+            Ok(false) => return Delivery::Gone,
+            Err(_) => return Delivery::Retry,
         }
         let subscription = &device.settings.subscription;
         let Some(url) = endpoint(&subscription.endpoint) else {
@@ -411,7 +458,15 @@ impl Inner {
         match sent {
             Ok(r) if r.status().is_success() => Delivery::Sent,
             Ok(r) if matches!(r.status(), Code::GONE | Code::NOT_FOUND) => {
-                let _ = self.remove(&device.owner, Some(&device.id));
+                let owner = device.owner.clone();
+                let id = device.id.clone();
+                let _ = self
+                    .blocking(move |inner| {
+                        inner
+                            .remove(&owner, Some(&id))
+                            .map_err(|_| Code::SERVICE_UNAVAILABLE)
+                    })
+                    .await;
                 Delivery::Gone
             }
             _ => Delivery::Retry,
@@ -645,10 +700,19 @@ async fn worker(weak: Weak<Inner>, mut cursor: Cursor) {
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        let devices = inner.devices.lock().unwrap().clone();
-        let Ok(notices) = cursor.poll(&inner.store) else {
-            continue;
+        // One poll at a time, independent of any stalled HTTP deliveries.
+        let reader = inner.clone();
+        let Ok((next, devices, notices)) = tokio::task::spawn_blocking(move || {
+            let devices = reader.devices.lock().unwrap().clone();
+            let notices = cursor.poll(&reader.store);
+            (cursor, devices, notices)
+        })
+        .await
+        else {
+            break;
         };
+        cursor = next;
+        let Ok(notices) = notices else { continue };
         queue.collect(&devices, notices);
         let mut due = Vec::new();
         for d in devices {

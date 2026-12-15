@@ -23,6 +23,14 @@ The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture
 | Notifications | Tests with synthetic keys covered encryption, signing, filters, permissions, quiet hours and summaries of stale events. A browser test with a mock service verified that users could subscribe and unsubscribe. The tests did not measure external delivery. |
 | Installation | Tests in isolated directories checked the contents of the SPK, handling of a missing volume and automatic restart after the child process exited. They also verified that a second instance could not start, the service shut down and data survived a simulated version change. |
 
+## Slow storage
+
+In `tests/slow_storage.rs`, seven synthetic cameras stream H.264 continuously. Once recording starts, the test holds the index lock for 16 seconds. With the original implementation, each camera logged a disconnect and a clock jump. With the bounded queue, all seven connections stayed open. FFmpeg decoded one continuous file per camera, each with at least 160 frames. The duration in the index matched the frame count at 10 frames per second.
+
+The writer queue holds up to 600 frames and 16 MiB of compressed data per camera. The service timestamps frames on arrival. The buffer absorbs disk delays, but the amount of time it covers depends on the frame rate and bitrate. It cannot guarantee 16 seconds under all conditions. Any data held only in memory is lost in a power failure. When the queue reaches either limit, the source waits for space. If the wait times out, the service reports a storage problem and reconnects.
+
+A separate test delayed access to SQLite during eight concurrent API operations. On a single Tokio thread, a timer fired, the service validated an active session and the RTSP client received 26 consecutive frames. Another test closed the browser connection while the service was saving camera settings. Once the index lock was released, the active configuration matched the saved configuration.
+
 ## What remains unverified
 
 SIGKILL leaves the kernel and disk cache running. Measuring data loss during a power failure requires a separate test system with a disposable volume. Deleting a test row from the index reproduces the on-disk state after a file rename. This test does not measure the actual time window between the rename and the index update.
