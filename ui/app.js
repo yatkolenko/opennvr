@@ -203,9 +203,9 @@ function input(type, attrs = {}) {
 function nameInput() {
   return input('text', {required:true, maxlength:64, autocomplete:'username', name:'name'});
 }
-function passwordInput(fresh = true) {
+function passwordInput(fresh = true, name = 'password') {
   return input('password', {
-    required:true, minlength:fresh ? 12 : null, maxlength:128, name:'password',
+    required:true, minlength:fresh ? 12 : null, maxlength:128, name,
     autocomplete:fresh ? 'new-password' : 'current-password',
   });
 }
@@ -367,21 +367,58 @@ function cameraById(id) { return state.cameras.find(x => x.id === id); }
 function cameraUsage(c) {
   return 'Занято ' + sizeMB(c.used_mb) + (c.quota_mb ? ' из ' + sizeMB(c.quota_mb) : ' · общий лимит');
 }
+// Camera credentials and the owner's login share the same origin. Keep the
+// credential fields out of the DOM until the owner opts in to changing them.
+const cameraField = {
+  autocomplete:'off', autocapitalize:'none', spellcheck:'false',
+  'data-1p-ignore':'true', 'data-lpignore':'true', 'data-bwignore':'true',
+};
+function cameraCredentials(existing, signal) {
+  const section = el('div', {class:'pair', hidden:true});
+  const options = existing ? {keep:'Оставить как есть', edit:'Указать логин и пароль', clear:'Подключаться без пароля'}
+    : {keep:'Без пароля', edit:'Указать логин и пароль'};
+  const access = select('Доступ к камере', options, 'keep', renderFields);
+  let name, password;
+  function reset() {
+    if (name) name.value = password.value = '';
+    name = password = null;
+    section.replaceChildren();
+    section.hidden = true;
+  }
+  signal.addEventListener('abort', reset, {once:true});
+  function renderFields() {
+    reset();
+    if (access.value !== 'edit') return;
+    name = input('text', cameraField);
+    password = input('password', {...cameraField, autocomplete:'new-password', readonly:true});
+    password.onfocus = () => { password.readOnly = false; };
+    section.append(field('Логин камеры', name), field('Пароль камеры', password));
+    section.hidden = false;
+  }
+  function apply(data) {
+    if (access.value === 'clear') data.username = data.password = '';
+    if (access.value !== 'edit') return;
+    if (CSS.supports('selector(:autofill)') && (name.matches(':autofill') || password.matches(':autofill'))) {
+      renderFields();
+      throw new Error('Введите данные камеры вручную. Автозаполнение отключено.');
+    }
+    if (!name.value && !password.value) throw new Error('Укажите данные для входа в камеру.');
+    if (name.value) data.username = name.value;
+    if (password.value) data.password = password.value;
+  }
+  return {access:field('Доступ к камере', access), section, apply};
+}
 function cameraEditor(camera, section) {
   const c = camera ? cameraById(camera.id) : {};
   if (!c) return;
   const title = section === 'zones' ? 'Зоны движения' : section === 'quota' ? 'Квота камеры' :
     camera ? 'Настройки камеры' : 'Новая камера';
   const {box, close, signal} = modal(title);
-  const name = input('text', {value:c.name, required:true, maxlength:64, autocomplete:'off'});
-  const connection = {type:'url', autocomplete:'off', placeholder:'rtsp://camera.invalid/stream'};
+  const name = input('text', {...cameraField, value:c.name, required:true, maxlength:64});
+  const connection = {...cameraField, type:'url', placeholder:'rtsp://camera.invalid/stream'};
   const url = el('input', {...connection, required:!camera});
   const sub = el('input', connection);
-  const username = input('text', {autocomplete:'off'});
-  const password = input('password', {autocomplete:'new-password'});
-  const clearLogin = check('Подключаться без пароля', false, e => {
-    username.disabled = password.disabled = e.target.checked;
-  });
+  const credentials = cameraCredentials(Boolean(camera),signal);
   const clearSub = check('Отключить второй поток', false, e => { sub.disabled = e.target.checked; });
   const enabled = check('Подключаться к камере', !c.paused, () => {});
   const mode = select('Режим записи', modes, c.mode || 'motion');
@@ -416,7 +453,7 @@ function cameraEditor(camera, section) {
         camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
         field('Основной поток RTSP', url, 'Укажите данные для входа отдельно от адреса.'),
         field('Второй поток для анализа', sub, 'Необязательно'), camera && clearSub,
-        el('div', {class:'pair'}, field('Пользователь', username), field('Пароль', password)), camera && clearLogin)),
+        credentials.access, credentials.section)),
     zone.node,
     el('details', {}, el('summary', {}, 'Запись и хранение'),
       el('div', {class:'stack'}, quotaSection,
@@ -441,10 +478,8 @@ function cameraEditor(camera, section) {
         throw new Error('Укажите RTSP-адрес без имени пользователя, пароля и фрагмента.');
       data[field] = value;
     }
-    if (username.value) data.username = username.value;
-    if (password.value) data.password = password.value;
     if (sub.disabled) data.sub_url = '';
-    if (username.disabled) data.username = data.password = '';
+    if (!section) credentials.apply(data);
     if (data.quota_mb > 0 && data.quota_mb !== latest.quota_mb && data.quota_mb < latest.used_mb &&
         !confirm('Чтобы освободить место, служба может удалить старые незащищённые записи этой камеры. Сохранить квоту?')) return;
     await post('cameras', data);
@@ -456,12 +491,59 @@ function cameraEditor(camera, section) {
     toast(camera ? 'Настройки сохранены' : 'Камера добавлена');
     render();
   }, ...content);
+  settings.autocomplete = 'off';
   box.append(settings);
   if (section === 'zones') {
     box.classList.add('zone-dialog');
     zone.node.open = true;
   } else if (section === 'quota') quota.focus();
   else name.focus();
+}
+function changePassword() {
+  if (!state.user?.admin) return;
+  const {box, close, signal} = modal('Сменить пароль');
+  const account = input('text', {name:'username', value:state.user.name, readonly:true, autocomplete:'username'});
+  const current = passwordInput(false, 'current_password');
+  const next = passwordInput(true, 'new_password');
+  const confirm = passwordInput(true, 'confirm_password');
+  const reset = () => { current.value = next.value = confirm.value = ''; };
+  signal.addEventListener('abort', reset, {once:true});
+  const form = formWithSubmit('Сохранить пароль', async () => {
+    if (next.value !== confirm.value) {
+      confirm.focus();
+      throw new Error('Пароли не совпадают. Повторите новый пароль.');
+    }
+    if (current.value === next.value) {
+      next.focus();
+      throw new Error('Новый пароль должен отличаться от текущего.');
+    }
+    if ([...next.value].length < 12) {
+      next.focus();
+      throw new Error('Введите не менее 12 символов.');
+    }
+    try {
+      await post('password', {current_password:current.value, new_password:next.value});
+    } catch (e) {
+      current.value = '';
+      if (e.status === 403) {
+        current.focus();
+        throw new Error('Неверный текущий пароль.');
+      }
+      throw e;
+    }
+    reset();
+    if (!signal.aborted) close();
+    if (state.user) {
+      toast('Пароль изменён. Остальные сеансы завершены.');
+      // Changing the password revokes all push subscriptions. Only this
+      // authenticated browser can restore its existing subscription now.
+      syncAlerts(true);
+    }
+  }, field('Владелец', account), field('Текущий пароль', current),
+  field('Новый пароль', next, 'От 12 до 128 символов'), field('Повторите новый пароль', confirm),
+  el('small', {}, 'Этот сеанс останется открытым. На других устройствах для получения уведомлений потребуется войти заново.'));
+  box.append(form);
+  current.focus();
 }
 function userEditor(user) {
   const {box, close} = modal(user ? 'Доступ к камерам' : 'Новый пользователь');
@@ -593,6 +675,7 @@ function systemView({root, signal}) {
   install.id = 'install';
   const profile = el('section', {class:'card stack'}, el('h2', {}, 'Профиль'),
     el('div', {class:'row between wrap'}, el('span', {}, state.user.name), btn('Выйти', logout, 'exit')),
+    state.user.admin && btn('Сменить пароль', changePassword, 'lock'),
     field('Часовой пояс', tz), install);
   const list = cameraSettings();
   const left = el('div', {class:'stack'}, list);
@@ -691,7 +774,8 @@ async function subscribe(create) {
   if (!scope.aborted) saveAlerts({enabled:true, device:id});
 }
 let syncTimer;
-function syncAlerts() {
+function syncAlerts(revoked = false) {
+  if (revoked && state.prefs.alerts?.device && !canPush()) saveAlerts({device:null});
   if (!state.prefs.alerts?.device || !canPush()) return;
   const {signal} = session;
   clearTimeout(syncTimer);
@@ -699,7 +783,12 @@ function syncAlerts() {
     if (signal.aborted || !state.prefs.alerts?.device) return;
     try { await subscribe(false); }
     catch {
-      if (!signal.aborted) toast('Сервер не подтвердил настройки фоновой доставки');
+      if (signal.aborted) return;
+      if (revoked) {
+        saveAlerts({device:null});
+        if (state.section === 'alerts') render();
+      }
+      toast('Сервер не подтвердил настройки фоновой доставки');
     }
   }, 450);
 }

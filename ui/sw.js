@@ -1,7 +1,7 @@
 // Cache only the public shell, never API replies, footage or snapshots.
 const scope = self.registration.scope;
 const prefix = 'opennvr-' + scope + '-';
-const cache = prefix + '2';
+const cache = prefix + '3';
 const shell = ['./','./app.js','./live.js','./archive.js','./style.css','./icon.svg','./manifest.webmanifest']
   .map(path => new URL(path, scope).href);
 

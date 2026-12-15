@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 
 @contextmanager
@@ -32,6 +32,48 @@ def process(args, **kwargs):
                 child.kill()
                 child.wait()
                 raise
+
+
+def fill_secret(page, selector, value):
+    # Playwright's failure diagnostics for fill() can include the value.
+    try:
+        page.fill(selector, value)
+    except BrowserError:
+        raise AssertionError(f"Unable to fill {selector}") from None
+
+
+def change_password(page, port, password):
+    """Use a separate cookie jar for the owner's second session."""
+    base = f"http://127.0.0.1:{port}/api/"
+    other = page.context.browser.new_context()
+    try:
+        assert other.request.post(base + "login", data={"name": "owner", "password": password}).ok
+        new_password = secrets.token_urlsafe(24)
+        page.click('button:has-text("Сменить пароль")')
+        fill_secret(page, 'dialog input[name=current_password]', secrets.token_urlsafe(24))
+        fill_secret(page, 'dialog input[name=new_password]', new_password)
+        fill_secret(page, 'dialog input[name=confirm_password]', secrets.token_urlsafe(24))
+        page.click("dialog button[type=submit]")
+        page.wait_for_selector('dialog [role=alert]:has-text("Пароли не совпадают")')
+
+        fill_secret(page, 'dialog input[name=confirm_password]', new_password)
+        with page.expect_response(base + "password") as failed:
+            page.click("dialog button[type=submit]")
+        assert failed.value.status == 403
+        page.wait_for_selector('dialog [role=alert]:has-text("Неверный текущий пароль")')
+        assert page.request.get(base + "system").ok and other.request.get(base + "system").ok
+
+        fill_secret(page, 'dialog input[name=current_password]', password)
+        with page.expect_response(base + "password") as changed:
+            page.click("dialog button[type=submit]")
+        assert changed.value.ok
+        page.wait_for_selector("dialog", state="detached")
+        assert page.request.get(base + "system").ok
+        assert other.request.get(base + "system").status == 401
+        assert other.request.post(base + "login", data={"name": "owner", "password": password}).status == 403
+        return new_password
+    finally:
+        other.close()
 
 
 def exercise(page, root, port, source):
@@ -52,12 +94,18 @@ def exercise(page, root, port, source):
     page.on("response", lambda r: snapshots.append(r) if "/snapshot?at=" in r.url else None)
     page.on("pageerror", lambda e: errors.append(type(e).__name__))
     page.goto(f"http://127.0.0.1:{port}/")
-    page.fill("[autocomplete=one-time-code]", (root / "setup.token").read_text().strip())
+    fill_secret(page, "[autocomplete=one-time-code]", (root / "setup.token").read_text().strip())
     page.fill("input[name=name]", "owner")
     password = secrets.token_urlsafe(24)
-    page.fill("input[name=password]", password)
+    fill_secret(page, "input[name=password]", password)
     page.click("button[type=submit]")
     page.click('button:has-text("Добавить камеру")')
+    assert page.locator("dialog input[type=password]").count() == 0
+    camera_login = page.locator('dialog select[aria-label="Доступ к камере"]')
+    camera_login.select_option("edit")
+    assert page.locator('dialog input[type=password]').input_value() == ""
+    camera_login.select_option("keep")
+    assert page.locator("dialog input[type=password]").count() == 0
     page.locator("dialog input[type=text]").first.fill("Test stream")
     page.locator("dialog input[type=url]").first.fill(f"rtsp://127.0.0.1:{source}/stream")
     page.select_option("dialog select", "continuous")
@@ -147,10 +195,13 @@ def exercise(page, root, port, source):
     assert camera()["zones"] == updated["zones"]
     layout(1360, 820)
     page.click("#tab-system")
+    layout(320, 640)
+    password = change_password(page, port, password)
+    layout(1360, 820)
     page.click('button:has-text("Выйти")')
     page.wait_for_selector("input[name=name]")
     page.fill("input[name=name]", "owner")
-    page.fill("input[name=password]", password)
+    fill_secret(page, "input[name=password]", password)
     page.click("button[type=submit]")
     page.wait_for_selector("#tab-live")
     page.click("#tab-live")
@@ -219,7 +270,7 @@ def main():
                     exercise(browser.new_page(), root, port, source)
                 finally:
                     browser.close()
-    print("Panel, live recovery, archive, quotas, zones, login, offline shell and frame fallback passed")
+    print("Panel, live recovery, archive, quotas, zones, password change, login, offline shell and frame fallback passed")
 
 
 if __name__ == "__main__":
