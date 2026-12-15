@@ -154,7 +154,11 @@ class Fixture:
                     stamp += 900000
                 if mode != "freeze":
                     stamp += 90000 // FPS
-                group = self.frames[0 if mode == "still" else index % len(self.frames)]
+                # The moving scene must continue from the IDR we actually
+                # emitted, never from an unsent reference in the old GOP.
+                if mode == "still":
+                    index = 0
+                group = self.frames[index % len(self.frames)]
                 if mode == "inter":
                     group = self.frames[1 + index % (FPS - 1)]
                 for n, data in enumerate(group):

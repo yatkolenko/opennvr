@@ -169,7 +169,7 @@ fn verify_recording(codec: &str, config: &[u8; 4]) {
         if codec == "libx265" {
             command.args([
                 "-x265-params",
-                "pools=none:frame-threads=1:log-level=error:open-gop=0",
+                &format!("pools=none:frame-threads=1:log-level=error:open-gop=0:keyint=10:scenecut=0:b-adapt=0:bframes={bframes}"),
             ]);
         }
         run(command.arg(&source));
@@ -207,6 +207,7 @@ fn verify_recording(codec: &str, config: &[u8; 4]) {
             .collect();
         let expected = decoded(&source);
         assert_eq!(expected.len(), 20);
+        assert_eq!(frames.iter().map(|s| s.pts).is_sorted(), bframes == "0");
         let mut writer = Writer::create(&part, &init).unwrap();
         writer.append(&fragment(1, 0, &frames[..10])).unwrap();
         let last = fragment(2, 90000, &frames[10..]);

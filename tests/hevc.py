@@ -7,7 +7,6 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-import urllib.request
 
 from system import TestServer, wait
 
@@ -18,10 +17,11 @@ def verify(data):
         "stream=codec_name,codec_tag_string,width,height", "-of", "json", "pipe:0"
     ], input=data))["streams"][0]
     assert stream == dict(codec_name="hevc", codec_tag_string="hvc1", width=320, height=240)
-    checksums = sp.check_output([
+    result = sp.run([
         "ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "framemd5", "-"
-    ], input=data)
-    rows = [r.split(b",")[-1] for r in checksums.splitlines() if r.startswith(b"0,")]
+    ], input=data, capture_output=True, check=True)
+    assert not result.stderr, result.stderr
+    rows = [r.split(b",")[-1] for r in result.stdout.splitlines() if r.startswith(b"0,")]
     assert len(set(rows)) >= 2
     return len(rows)
 
