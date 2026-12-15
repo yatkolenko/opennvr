@@ -259,7 +259,7 @@ struct Stamped {
 // RTSP supplies presentation time, not decode time. Preserve decode order
 // while estimating the frame period from adjacent presentation instants.
 // A forward reference picture must not add several frame periods per B-frame.
-fn set_durations(samples: &mut [Sample], previous: u32) -> u32 {
+fn set_durations(samples: &mut [Sample], previous: u32, next: Option<i64>) -> u32 {
     let mut pts: Vec<_> = samples.iter().map(|s| s.pts).collect();
     let reordered = !pts.is_sorted();
     pts.sort_unstable();
@@ -268,16 +268,24 @@ fn set_durations(samples: &mut [Sample], previous: u32) -> u32 {
         .map(|p| p[1] - p[0])
         .filter(|v| (90..=180_000).contains(v))
         .collect();
-    if periods.is_empty() {
-        return previous;
-    }
     periods.sort_unstable();
-    let period = periods[(periods.len() - 1) / 2] as u32;
+    let period = if periods.is_empty() {
+        previous
+    } else {
+        periods[(periods.len() - 1) / 2] as u32
+    };
     for (i, s) in samples.iter_mut().enumerate() {
-        s.duration = if reordered || i + 1 == pts.len() {
+        s.duration = if reordered {
             period
         } else {
-            (pts[i + 1] - pts[i]).clamp(1, 180_000) as u32
+            // A guessed duration at every sync drifts away from the actual
+            // timestamps when the source has an uneven frame cadence.
+            pts.get(i + 1)
+                .copied()
+                .or(next)
+                .map(|t| t - pts[i])
+                .filter(|d| (1..=180_000).contains(d))
+                .map_or(period, |d| d as u32)
         };
     }
     period
@@ -332,11 +340,15 @@ impl Segment {
             duration: self.period,
         });
     }
-    fn flush(&mut self, store: &Store, feed: &Feed) -> Result<()> {
+    fn flush(&mut self, store: &Store, feed: &Feed, next_pts: Option<i64>) -> Result<()> {
         if self.batch.is_empty() {
             return Ok(());
         }
-        self.period = set_durations(&mut self.batch, self.period);
+        self.period = set_durations(
+            &mut self.batch,
+            self.period,
+            next_pts.map(|p| p - self.first),
+        );
         let frag = media::fragment(self.sequence, self.base, &self.batch);
         ensure!(!frag.is_empty());
         self.written += frag.len() as u64;
@@ -441,8 +453,11 @@ impl Recorder {
         }
     }
     fn close(&mut self) -> Result<()> {
+        self.close_at(None)
+    }
+    fn close_at(&mut self, next_pts: Option<i64>) -> Result<()> {
         if let Some(mut segment) = self.segment.take() {
-            segment.flush(&self.store, &self.feed)?;
+            segment.flush(&self.store, &self.feed, next_pts)?;
             let info = segment.writer.finish()?;
             self.store.publish(&segment.clip, info, false)?;
             self.store.release(&self.config.id);
@@ -586,7 +601,19 @@ impl Recorder {
             || (self.config.mode == "motion"
                 && (self.active.is_some() || !matches!(self.detector, DetectorGuard::Healthy)));
         if !wanted {
-            self.close()?;
+            // Closing on a dependent picture leaves the pre-roll empty until
+            // the next keyframe. Save the rest of this GOP so another trigger
+            // in that interval still has a decodable start. Bound the tail if
+            // the encoder stops sending random access pictures.
+            if !stamp.frame.key
+                && self
+                    .segment
+                    .as_ref()
+                    .is_some_and(|s| stamp.frame.pts - s.first < 60 * 90_000)
+            {
+                return self.write(stamp.frame);
+            }
+            self.close_at(Some(stamp.frame.pts))?;
             if self.config.mode == "motion" {
                 self.buffer(stamp);
             }
@@ -598,7 +625,7 @@ impl Recorder {
                 .as_ref()
                 .is_some_and(|s| stamp.frame.pts - s.first >= 30 * 90_000)
         {
-            self.close()?;
+            self.close_at(Some(stamp.frame.pts))?;
         }
         if self.segment.is_none() {
             if self.ring.is_empty() && !stamp.frame.key {
@@ -646,14 +673,14 @@ impl Recorder {
     fn write(&mut self, f: Frame) -> Result<()> {
         let s = self.segment.as_mut().unwrap();
         let elapsed = f.pts - s.first - s.base as i64;
-        s.push(f);
         if elapsed >= 162_000
             || s.last_flush.elapsed() >= Duration::from_millis(1800)
             || s.batch.len() >= 1024
-            || s.bytes >= 4 * 1024 * 1024
+            || s.bytes + f.data.len() > 4 * 1024 * 1024
         {
-            s.flush(&self.store, &self.feed)?;
+            s.flush(&self.store, &self.feed, Some(f.pts))?;
         }
+        s.push(f);
         Ok(())
     }
 }
@@ -694,8 +721,27 @@ mod tests {
                 duration: 4500,
             })
             .collect();
-        assert_eq!(set_durations(&mut batch, 4500), 9000);
+        assert_eq!(set_durations(&mut batch, 4500, Some(99_000)), 9000);
         assert_eq!(batch.iter().map(|s| s.duration).sum::<u32>(), 63000);
         assert_eq!(batch[1].pts, 27000);
+    }
+
+    #[test]
+    fn uneven_frame_intervals_survive_sync_and_segment_boundaries() {
+        let mut batch: Vec<_> = [0, 9000, 18_000, 30_600, 39_600, 43_200]
+            .into_iter()
+            .map(|pts| Sample {
+                data: Bytes::new(),
+                key: pts == 0,
+                pts,
+                duration: 0,
+            })
+            .collect();
+        let mut period = 4500;
+        for (samples, next) in batch.chunks_mut(2).zip([18_000, 39_600, 54_000]) {
+            period = set_durations(samples, period, Some(next));
+        }
+        assert_eq!(batch.iter().map(|s| s.duration).sum::<u32>(), 54_000);
+        assert_eq!(batch[5].duration, 10_800);
     }
 }

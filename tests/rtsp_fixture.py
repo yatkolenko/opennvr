@@ -54,7 +54,7 @@ def picture(index):
     return luma + bytes([128]) * (WIDTH * HEIGHT // 2)
 
 
-def encode(ffmpeg, hevc=False):
+def encode(ffmpeg, hevc=False, gop=FPS):
     codec = "libx265" if hevc else "libx264"
     options = "pools=none:frame-threads=1:log-level=error:open-gop=0" if hevc else "threads=1"
     frames = b"".join(picture(i) for i in range(100))
@@ -63,7 +63,7 @@ def encode(ffmpeg, hevc=False):
         "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "pipe:0",
         "-an", "-c:v", codec, "-preset", "ultrafast", "-tune", "zerolatency",
         "-x265-params" if hevc else "-x264-params",
-        f"{options}:aud=1:repeat-headers=1:keyint={FPS}:scenecut=0",
+        f"{options}:aud=1:repeat-headers=1:keyint={gop}:scenecut=0",
         "-f", "hevc" if hevc else "h264", "pipe:1",
     ], input=frames, stdout=subprocess.PIPE, check=True).stdout
     units = []
@@ -103,7 +103,8 @@ class Fixture:
         self.stats = args.stats
         self.counts = dict(attempts=0, plays=0, active=0, peak=0)
         self.once = None
-        units = encode(args.ffmpeg, args.hevc)
+        self.gop = getattr(args, "gop", FPS)
+        units = encode(args.ffmpeg, args.hevc, self.gop)
         self.frames = [list(packets(unit, args.hevc)) for unit in units]
         codec = "H265" if args.hevc else "H264"
         if args.hevc:
@@ -160,7 +161,7 @@ class Fixture:
                     index = 0
                 group = self.frames[index % len(self.frames)]
                 if mode == "inter":
-                    group = self.frames[1 + index % (FPS - 1)]
+                    group = self.frames[1 + index % (self.gop - 1)]
                 for n, data in enumerate(group):
                     payload = 96 | (128 if n + 1 == len(group) else 0)
                     writer.write(struct.pack("!BBHBBHII", 36, 0, len(data) + 12, 128,
@@ -233,11 +234,15 @@ class Fixture:
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hevc", action="store_true")
+    parser.add_argument("--gop", type=int, default=FPS, metavar="FRAMES",
+                        help="keyframe interval in the 100-frame loop (default: 10)")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--port", type=int, default=18554)
     parser.add_argument("--control", type=Path)
     parser.add_argument("--stats", type=Path)
     args = parser.parse_args()
+    if not 2 <= args.gop <= 100:
+        parser.error("--gop must be between 2 and 100 frames")
     fixture = Fixture(args)
     server = await asyncio.start_server(fixture.handle, "127.0.0.1", args.port)
     print(server.sockets[0].getsockname()[1], flush=True)
