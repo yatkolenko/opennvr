@@ -99,11 +99,18 @@ function connection(c) {
     describe_timeout:'Нет ответа RTSP', setup_timeout:'Камера не открыла сеанс',
     rtp_timeout:'Кадры не поступают', rtp_eof:'Камера закрыла соединение',
     storage:'Проверьте место на диске и квоту', lag:'Анализ не успевает за потоком',
+    detector_timeout:'Нет новых кадров для анализа',
   }[reason];
   const detail = hint ? hint + ' (' + reason + ')' : reason;
   return status(c) + ' · ' + (c.reason ? detail : 'Детектор — ' + detail);
 }
-function status(c) { return state.offline ? 'Сервер недоступен' : statuses[c.status] || 'Нет данных'; }
+function status(c) {
+  if (state.offline) return 'Сервер недоступен';
+  if (c.status === 'online' && c.detector_fallback) {
+    return c.detector_reason ? 'Детектор недоступен · непрерывный режим' : 'Детектор восстановлен · дозапись';
+  }
+  return statuses[c.status] || 'Нет данных';
+}
 
 // Format in the selected time zone. Convert each midnight independently for DST.
 let zone, clock, calendar;

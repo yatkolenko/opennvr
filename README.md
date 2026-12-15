@@ -33,8 +33,10 @@ For Synology DSM, follow the [SPK build and installation instructions](packaging
 ## How recording works
 
 - Each camera has its own RTSP/TCP session, inactivity watchdog and reconnect timer. A failed camera login pauses retries until the configuration changes.
+- Owners can pause a camera in the system settings and keep its archive. Connection diagnostics report separately on the recording and analysis streams. If an anonymous H.264 source sends nonstandard RTSP replies, the service can try a second parser on the next connection.
 - The recorder copies H.264 access units directly to a video-only MP4 track. Each file starts on a keyframe. The recorder normally syncs data to disk in batches every 1.8 seconds. On restart, it verifies frame checksums and makes the intact portion of each interrupted recording available. If a failure occurred between a file rename and the database commit, it reindexes the file.
 - Motion detection samples luminance twice per second and can use a separate stream. The detector evaluates each polygon independently. For each camera, OpenNVR buffers up to 24 MiB or 4,096 frames of pre-event video, whichever limit it reaches first. The actual duration depends on bitrate and keyframe spacing.
+- In motion mode, if previews stop for three seconds while the main stream remains healthy, OpenNVR starts recording that stream continuously. Motion mode resumes once previews return and the configured post-roll interval elapses. The usual quota still applies, so a prolonged detector outage can shorten archive retention.
 - Continuous recording, motion recording and live-only viewing share the same camera access controls. The archive supports byte-range requests, displays gaps on the timeline and lets you protect recordings and play them at up to 10× speed. Live playback requires a browser with H.264 and Media Source Extensions support.
 - Web Push is optional. Delivery requires a supported provider and network access. The recorder keeps a local event history. The progressive web app caches only public interface assets.
 
@@ -49,6 +51,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --offline -- --include-ignored
 python3 tests/system.py
 python3 tests/isolation.py
+python3 tests/detector_fallback.py
 python3 tests/panel.py
 python3 packaging/test_package.py -v
 ```

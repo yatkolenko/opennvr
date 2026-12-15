@@ -161,7 +161,7 @@ function focusPlayer(ctx, cam, step) {
     const c = ctx.current();
     const online = !state.offline && (c.status === 'online' || c.status === 'storage');
     note.textContent = online ? caption : status(c);
-    badge.textContent = c.status === 'online' && !state.offline && !caption ? 'Эфир' : status(c);
+    badge.textContent = c.status === 'online' && !state.offline && !caption && !c.detector_fallback ? 'Эфир' : status(c);
     badge.classList.toggle('good', online && c.status !== 'storage');
     rec.hidden = !online || !c.recording;
     const resolution = c.width && c.height && (c.width + ' × ' + c.height);

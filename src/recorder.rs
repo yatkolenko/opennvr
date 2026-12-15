@@ -25,6 +25,11 @@ pub struct Status {
     pub status: &'static str,
     pub reason: Option<&'static str>,
     pub detector_reason: Option<&'static str>,
+    /// Motion mode is preserving the main stream while analysis is unavailable
+    /// or in its recovery tail. Only `recording` confirms a durable write.
+    pub detector_fallback: bool,
+    #[serde(skip)]
+    preview_at: Option<Instant>,
     pub recording: bool,
     pub width: u16,
     pub height: u16,
@@ -94,6 +99,8 @@ impl Service {
                 status: if c.paused { "paused" } else { "connecting" },
                 reason: None,
                 detector_reason: None,
+                detector_fallback: false,
+                preview_at: None,
                 recording: false,
                 width: 0,
                 height: 0,
@@ -160,6 +167,7 @@ impl Service {
                             {
                                 let mut state = detector_feed.state.lock().unwrap();
                                 state.last_detection = Some(t);
+                                state.preview_at = Some(Instant::now());
                                 state.detector_reason = None;
                             }
                             if moved {
@@ -310,8 +318,43 @@ impl Segment {
     }
 }
 
+// Six missed samples at the normal 2 Hz cadence. Start counting only when
+// the main stream has supplied a usable keyframe. The ordinary pre-roll
+// buffer covers this delay when configured for at least three seconds.
+const PREVIEW_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+enum DetectorGuard {
+    #[default]
+    Healthy,
+    Stale,
+    Recovering(Instant),
+}
+
+impl DetectorGuard {
+    fn update(&mut self, since: Instant, preview: Option<Instant>, at: Instant, post: Duration) {
+        let latest = preview.unwrap_or(since).max(since);
+        if at.saturating_duration_since(latest) >= PREVIEW_GRACE {
+            *self = Self::Stale;
+        } else {
+            match *self {
+                Self::Stale => *self = Self::Recovering(latest),
+                // A lone keyframe after a stall does not prove that the
+                // detector can keep decoding the stream.
+                Self::Recovering(first)
+                    if latest > first && at.saturating_duration_since(first) >= post =>
+                {
+                    *self = Self::Healthy;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 struct Recorder {
     config: Camera,
+    detector: DetectorGuard,
     store: Arc<Store>,
     feed: Feed,
     segment: Option<Segment>,
@@ -335,6 +378,7 @@ impl Recorder {
     ) -> Self {
         Self {
             config,
+            detector: DetectorGuard::default(),
             store,
             feed,
             changes,
@@ -368,6 +412,8 @@ impl Recorder {
     fn reset(&mut self) {
         self.avcc = Bytes::new();
         self.anchor = None;
+        self.detector = DetectorGuard::default();
+        self.feed.state.lock().unwrap().detector_fallback = false;
         self.ring.clear();
         self.buffered = 0;
         self.clear_motion();
@@ -462,6 +508,18 @@ impl Recorder {
             state.last_frame = Some(t);
             state.width = stamp.frame.width;
             state.height = stamp.frame.height;
+            if self.config.mode == "motion" {
+                self.detector.update(
+                    self.since,
+                    state.preview_at,
+                    Instant::now(),
+                    Duration::from_secs(u64::from(self.config.post)),
+                );
+                state.detector_fallback = !matches!(self.detector, DetectorGuard::Healthy);
+                if matches!(self.detector, DetectorGuard::Stale) {
+                    state.detector_reason.get_or_insert("detector_timeout");
+                }
+            }
         }
         let _ = self.feed.live.send(Some(stamp.frame.clone()));
         if self.changes.has_changed().unwrap_or(false) {
@@ -483,7 +541,8 @@ impl Recorder {
             self.clear_motion();
         }
         let wanted = self.config.mode == "continuous"
-            || (self.config.mode == "motion" && self.active.is_some());
+            || (self.config.mode == "motion"
+                && (self.active.is_some() || !matches!(self.detector, DetectorGuard::Healthy)));
         if !wanted {
             self.close()?;
             if self.config.mode == "motion" {
@@ -560,6 +619,28 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detector_guard_observes_startup_and_requires_sustained_recovery() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let post = Duration::from_secs(1);
+        let mut guard = DetectorGuard::default();
+        guard.update(start, None, at(2), post);
+        assert!(matches!(guard, DetectorGuard::Healthy));
+        guard.update(start, Some(at(2)), at(4), post);
+        assert!(matches!(guard, DetectorGuard::Healthy));
+        guard.update(start, Some(at(2)), at(5), post);
+        assert!(matches!(guard, DetectorGuard::Stale));
+        guard.update(start, Some(at(6)), at(6), post);
+        guard.update(start, Some(at(6)), at(8), post);
+        assert!(matches!(guard, DetectorGuard::Recovering(_)));
+        guard.update(start, Some(at(6)), at(9), post);
+        assert!(matches!(guard, DetectorGuard::Stale));
+        guard.update(start, Some(at(10)), at(10), post);
+        guard.update(start, Some(at(11)), at(11), post);
+        assert!(matches!(guard, DetectorGuard::Healthy));
+    }
+
     #[test]
     fn reordered_video_does_not_inflate_duration() {
         let mut batch: Vec<_> = [0, 3, 1, 2, 6, 4, 5]
