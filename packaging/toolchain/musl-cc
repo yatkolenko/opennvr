@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -eu
+# cc-rs and rustc may each provide a target or a host C++ runtime. Keep Zig
+# responsible for the complete target runtime and baseline CPU selection.
+args=()
+while (($#)); do
+    case "$1" in
+        -L)
+            if [[ ${2:-} != */self-contained ]]; then args+=("-L" "$2"); fi
+            shift ;;
+        --target=*|-lc++|-lstdc++|-Wl,-Bdynamic|*/self-contained/*crt*.o) ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+exec zig "${OPENNVR_CC:-cc}" -target x86_64-linux-musl -mcpu=baseline \
+    "-ffile-prefix-map=$HOME=/builder" "${args[@]}"

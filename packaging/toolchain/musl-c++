@@ -1,0 +1,3 @@
+#!/bin/sh
+export OPENNVR_CC=c++
+exec "$(dirname "$0")/musl-cc" "$@"

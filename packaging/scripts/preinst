@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+[ "${SYNOPKG_PKG_STATUS:-}" = UPGRADE ] && exit 0
+
+case "${wizard_setup_token:-}" in
+    *[!0-9a-fA-F]*|'') exit 1 ;;
+esac
+[ "${#wizard_setup_token}" -eq 32 ]

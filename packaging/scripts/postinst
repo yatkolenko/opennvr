@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+umask 077
+token=${wizard_setup_token:-}
+unset wizard_setup_token
+# @VOLUME_CHECK@
+volume_ready || exit 1
+
+# Upgrades and reinstalls must never reset ownership or replace credentials.
+if [ -d "$OPENNVR_DATA" ]; then
+    [ -w "$OPENNVR_DATA" ] && exit 0
+    exit 1
+fi
+[ "${SYNOPKG_PKG_STATUS:-}" = UPGRADE ] && exit 1
+case "$token" in *[!0-9a-fA-F]*|'') exit 1 ;; esac
+[ "${#token}" -eq 32 ] || exit 1
+mkdir "$OPENNVR_DATA"
+set -C
+printf '%s' "$token" > "$OPENNVR_DATA/setup.token"

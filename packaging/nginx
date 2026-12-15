@@ -1,0 +1,23 @@
+# Included in the DSM server block. Never forward the DSM session or tokens.
+location ^~ /opennvr/ {
+    if ($scheme != https) { return 403; }
+    proxy_pass http://127.0.0.1:19864/;
+    proxy_http_version 1.1;
+    proxy_pass_request_headers off;
+    proxy_set_header Host $http_host;
+    proxy_set_header Connection "";
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Cookie "opennvr_sid=$cookie_opennvr_sid";
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Sec-Fetch-Site $http_sec_fetch_site;
+    proxy_set_header X-CSRF $http_x_csrf;
+    proxy_set_header Content-Type $content_type;
+    proxy_set_header Range $http_range;
+    proxy_set_header If-Range $http_if_range;
+    proxy_set_header Accept $http_accept;
+    proxy_set_header Last-Event-ID $http_last_event_id;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 90s;
+    access_log off;
+}

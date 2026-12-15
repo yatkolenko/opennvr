@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+umask 077
+ulimit -c 0
+unset wizard_setup_token
+# @VOLUME_CHECK@
+
+# Only a transient PID and an advisory lock go into /tmp. The supervisor must
+# be able to wait for the data volume without creating a fallback archive.
+self=$(readlink -f "$0")
+uid=$(id -u)
+[ "$uid" -ne 0 ] || exit 1
+run="/tmp/opennvr-$uid"
+mkdir "$run" 2>/dev/null || :
+[ ! -L "$run" ] && [ "$(stat -c '%u:%a' "$run")" = "$uid:700" ] || exit 1
+
+running() {
+    [ -f "$run/pid" ] && IFS= read -r pid < "$run/pid" || return 1
+    case "$pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    # A pidfile can outlive a process. Do not signal a different program.
+    tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | grep -Fxq "$self"
+}
+
+stop_child() {
+    stopping=1
+    [ -n "${child:-}" ] || return 0
+    trap '' TERM INT
+    kill -TERM "$child" 2>/dev/null || :
+    wait "$child" || :
+    exit 0
+}
+
+launch() {
+    [ "$stopping" = 0 ] || exit 0
+    "$@" &
+    child=$!
+    # TERM may arrive between fork and the assignment above.
+    [ "$stopping" = 0 ] || stop_child
+    wait "$child" || :
+    child=
+}
+
+case "${1:-}" in
+    supervise)
+        exec 9>"$run/lock"
+        flock -n 9 || exit 1
+        stopping=0
+        trap stop_child TERM INT
+        printf '%s\n' "$$" > "$run/pid"
+        export OPENNVR_BIND=127.0.0.1:19864 OPENNVR_PREFIX=/opennvr/ OPENNVR_SECURE=1
+        while :; do
+            if volume_ready && [ -d "$OPENNVR_DATA" ] && [ -w "$OPENNVR_DATA" ]; then
+                export OPENNVR_DATA
+                launch "$SYNOPKG_PKGDEST/bin/opennvr"
+            fi
+            launch sleep 5
+        done
+        ;;
+    start)
+        running && exit 0
+        env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+            SYNOPKG_PKGVAR="${SYNOPKG_PKGVAR:?}" SYNOPKG_PKGDEST="${SYNOPKG_PKGDEST:?}" \
+            /bin/sh "$self" supervise </dev/null >/dev/null 2>&1 &
+        sleep 1
+        running
+        ;;
+    stop)
+        running || exit 0
+        kill -TERM "$pid"
+        timeout=60
+        while running; do
+            [ "$timeout" -gt 0 ] || exit 1
+            sleep 1
+            timeout=$((timeout - 1))
+        done
+        ;;
+    status)
+        running || exit 3
+        ;;
+    *) exit 1 ;;
+esac
