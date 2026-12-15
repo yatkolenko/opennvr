@@ -31,11 +31,19 @@ The writer queue holds up to 600 frames and 16 MiB of compressed data per camera
 
 A separate test delayed access to SQLite during eight concurrent API operations. On a single Tokio thread, a timer fired, the service validated an active session and the RTSP client received 26 consecutive frames. Another test closed the browser connection while the service was saving camera settings. Once the index lock was released, the active configuration matched the saved configuration.
 
+## Restart with all cameras unavailable
+
+The [extended recovery test](../tests/extended_recovery.py) ran with four H.264 and three H.265 camera sessions on two local RTSP servers. The test sent SIGKILL while seven segments were open. Both fixtures then rejected RTSP sessions. After restart, the recorder recovered all seven files before any camera came back. Each file decoded and covered at least the last timestamp the recorder had reported as saved.
+
+After ten minutes offline, the test restored H.264 first. All four cameras in that group reported a new durable write within 4.7 seconds. The test then restored H.265. All three reported a new durable write within 30.2 seconds. These times include the wait for the next retry and apply to this run. Each camera's first new segment decoded to 300 frames in 30 seconds. The restart and offline events ended at the start of that segment.
+
+The fixtures refused sessions on loopback. The test did not interrupt a physical network or remove power.
+
 ## What remains unverified
 
 SIGKILL leaves the kernel and disk cache running. Measuring data loss during a power failure requires a separate test system with a disposable volume. Deleting a test row from the index reproduces the on-disk state after a file rename. This test does not measure the actual time window between the rename and the index update.
 
-Tests have yet to cover 72 hours of continuous operation under the target load, a prolonged network outage, importing recordings from camera memory cards, migrating an existing archive and rebooting DSM on physical hardware. For each device, verify the codec profile, keyframe frequency, simultaneous session count, motion detection and pre-recording. H.265 support requires a build with `--features hevc`. This version does not record audio tracks.
+Tests have yet to cover 72 hours of continuous operation under the target load, a prolonged physical network outage, importing recordings from camera memory cards, migrating an existing archive and rebooting DSM on physical hardware. For each device, verify the codec profile, keyframe frequency, simultaneous session count, motion detection and pre-recording. H.265 support requires a build with `--features hevc`. This version does not record audio tracks.
 
 ## Data ownership and migration scope
 

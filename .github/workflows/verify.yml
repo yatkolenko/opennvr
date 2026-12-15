@@ -47,3 +47,4 @@ jobs:
           cargo build --locked --features hevc
           cargo test --locked --offline --features hevc -- --include-ignored
           python3 tests/hevc.py
+          python3 tests/extended_recovery.py --seconds 5

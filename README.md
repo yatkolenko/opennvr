@@ -64,7 +64,14 @@ python3 tests/panel.py
 python3 packaging/test_package.py -v
 ```
 
-If you enabled the optional decoder, also run `python3 tests/hevc.py` against the HEVC build. This test requires FFmpeg with libx265.
+For a build with the optional decoder, run both commands below. FFmpeg needs libx265 as well as libx264.
+
+```sh
+python3 tests/hevc.py
+python3 tests/extended_recovery.py
+```
+
+The second test kills the local recorder while seven streams are writing. It restarts the recorder with both RTSP fixtures unavailable, verifies the interrupted files and brings the streams back in two groups. Allow about 12 minutes. Use `--seconds 5` for the shorter CI check.
 
 The system test creates an isolated directory and a loopback video source. It kills only the test process and decodes each recovered file. It leaves the host network, power supply and cameras undisturbed. The first Rust build fetches dependencies. Once Cargo has cached them, you can build with `CARGO_NET_OFFLINE=true`.
 

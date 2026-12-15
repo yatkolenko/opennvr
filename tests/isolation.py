@@ -11,9 +11,11 @@ import time
 from system import TestServer, decode, wait
 
 
-def source(context, mode):
-    child = sp.Popen([sys.executable, "tests/rtsp_fixture.py", "--port", "0", "--control", mode],
-                     text=True, stdout=sp.PIPE)
+def source(context, mode, *, hevc=False):
+    command = [sys.executable, "tests/rtsp_fixture.py", "--port", "0", "--control", mode]
+    if hevc:
+        command.append("--hevc")
+    child = sp.Popen(command, text=True, stdout=sp.PIPE)
     context.callback(child.wait, timeout=10)
     context.callback(child.terminate)
     return int(child.stdout.readline())
