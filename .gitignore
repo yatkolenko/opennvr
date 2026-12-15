@@ -74,3 +74,5 @@ __pycache__/
 *.pyc
 *.part
 *.token
+!/docs/demo/panel.png
+!/docs/demo/mobile.png

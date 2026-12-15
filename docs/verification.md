@@ -1,0 +1,32 @@
+# OpenNVR 0.1.0 verification
+
+## Reproducing the tests
+
+The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture.py` encodes 100 synthetic frames at 320 × 240 with a counter and a moving square. It sends ten frames per second, starting each second with a keyframe. The tests use the loopback address and leave the host's power supply, clock and network unchanged.
+
+| Test | Observed results |
+| --- | --- |
+| RTSP | Tests covered a camera coming online late, ten consecutive disconnects, an open connection with no frames, frozen timestamps, a time jump and missing keyframes. At most one session read the main stream at a time. A static scene with advancing timestamps remained available. |
+| File corruption | After the test truncated the last frame, FFmpeg decoded 19 of 20 frames. All 19 frame hashes matched the originals. In a separate clip with B-frames, all 20 hashes matched. The tests also cover corruption that leaves the file size unchanged and a partially written header. |
+| Process termination | In one full run on macOS, the service received SIGKILL three times. The test opened the last fragment after each restart. It verified the next recording within 9.9, 10.3 and 8.7 seconds on the three attempts, respectively. These times are upper bounds because they include signing in again and checking the previous recording. At the end of the run, FFmpeg read seven files and 382 frames. The frame count depends on system load during the test. |
+| Index and permissions | The test simulated a missing SQLite entry for a file. Two restarts produced no duplicates. A byte-range request returned the MP4 signature. A viewer without permission could not access the camera, snapshot, archive or system settings. A second writer could not open the same directory. |
+| Motion and retention | Tests covered changes inside and outside the detection polygon, clip creation and linking the event to the clip. Reducing the test quota left both a protected clip and an unrelated file intact. |
+| Browser | In Chrome, the test opened the local live stream, resumed playback after a disconnect, played an archived clip and changed both playback speed and clip protection. Tests also covered detection zones, signing in again, the offline app shell and viewport sizes of 320 × 640, 390 × 844, 844 × 390 and 1360 × 820. |
+| Notifications | Tests with synthetic keys covered encryption, signing, filters, permissions, quiet hours and summaries of stale events. A browser test with a mock service verified that users could subscribe and unsubscribe. The tests did not measure external delivery. |
+| Installation | Tests in isolated directories checked the contents of the SPK, handling of a missing volume and automatic restart after the child process exited. They also verified that a second instance could not start, the service shut down and data survived a simulated version change. |
+
+## What remains unverified
+
+SIGKILL leaves the kernel and disk cache running. Measuring data loss during a power failure requires a separate test system with a disposable volume. Deleting a test row from the index reproduces the on-disk state after a file rename. This test does not measure the actual time window between the rename and the index update.
+
+Tests have yet to cover 72 hours of continuous operation under the target load, a prolonged network outage, importing recordings from camera memory cards, migrating an existing archive and rebooting DSM on physical hardware. For each device, verify the H.264 profile, keyframe frequency, simultaneous session count, motion detection and pre-recording. This version does not record H.265 or audio tracks.
+
+## Data ownership and migration scope
+
+| Data owner | Change |
+| --- | --- |
+| OpenNVR service on a local volume | SQLite starts with schema version 1 from `src/schema/001.sql.txt`. The service refuses to open an unknown schema version. |
+| Browser and PWA | Both use the API. Neither keeps a local copy of the tables or participates in replication. |
+| Other applications and clients | OpenNVR leaves existing recorder databases unchanged. The project has no external replicas or local Designer database. |
+
+Restoring an instance requires a consistent copy of the entire data directory made while the service is stopped. The device key is required to decrypt connection settings and subscriptions. Keep secrets and backups outside the source tree.

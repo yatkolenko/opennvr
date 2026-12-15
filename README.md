@@ -1,14 +1,57 @@
 # OpenNVR
 
-OpenNVR is an independent project to build a local network video recorder in Rust for Synology DSM. The first release aims to preserve the original video quality and resume recording automatically after network or power outages. The planned deployment uses a single SPK package without Docker. Phones and computers will share a responsive web interface.
+OpenNVR records H.264 video from RTSP cameras to local storage. A Rust service writes fragmented MP4 files, tracks gaps in SQLite and serves a Russian-language web app. Recording and playback work without a cloud account, an internet connection or Docker.
 
-**OpenNVR is in the design phase.** No working server or installable package is available yet.
+**Preview release.** OpenNVR has been tested with synthetic video. The [test report](docs/verification.md) separates measured results from pending hardware acceptance tests. Keep your existing recorder and backups until you have verified recovery on your own hardware.
 
-## Getting started
+![Desktop live view with four synthetic cameras](docs/demo/panel.png)
 
-1. [Architecture and development plan](docs/plan.md)
-2. [Failure recovery and acceptance tests](docs/reliability.md)
-3. [Interface requirements](docs/interface.md)
-4. [Data handling and publication guidelines](SECURITY.md)
+The demo uses generated illustrations. [See the mobile layout](docs/demo/mobile.png).
 
-The first testable build must record a test stream without internet access, recover from an interruption and open the recovered recording after a restart. The test uses synthetic video with a frame counter. You can develop OpenNVR without real camera addresses or access to cameras.
+## Run locally
+
+On Linux or macOS, use the current stable Rust toolchain, a C/C++ compiler and Python 3.9 or later. The synthetic camera needs FFmpeg with libx264. The recorder itself runs without the FFmpeg executable.
+
+In one terminal, start the synthetic camera on the loopback interface.
+
+```sh
+python3 tests/rtsp_fixture.py --port 18554
+```
+
+In a second terminal, start the service with a new private data directory. Save the directory path to reuse the recordings after a restart.
+
+```sh
+umask 077
+export OPENNVR_DATA="$(mktemp -d)"
+cargo run --locked
+```
+
+Open [the local dashboard](http://127.0.0.1:19864/). Use the one-time setup code from `setup.token` in the data directory to create the owner account. In the system settings, add `rtsp://127.0.0.1:18554/stream` as a camera and select continuous recording. The first clip appears in the archive after about 30 seconds or when you stop the service cleanly. New installations start with a 2 GB recording quota and a 5 GB free-space reserve.
+
+For Synology DSM, follow the [SPK build and installation instructions](packaging/README.md). The package targets x86-64 DSM systems. OpenNVR listens only on the loopback interface. DSM serves the dashboard over HTTPS at `/opennvr/`.
+
+## How recording works
+
+- Each camera has its own RTSP/TCP session, inactivity watchdog and reconnect timer. A failed camera login pauses retries until the configuration changes.
+- The recorder copies H.264 access units directly to a video-only MP4 track. Each file starts on a keyframe. The recorder normally syncs data to disk in batches every 1.8 seconds. On restart, it verifies frame checksums and makes the intact portion of each interrupted recording available. If a failure occurred between a file rename and the database commit, it reindexes the file.
+- Motion detection samples luminance twice per second and can use a separate stream. The detector evaluates each polygon independently. For each camera, OpenNVR buffers up to 24 MiB or 4,096 frames of pre-event video, whichever limit it reaches first. The actual duration depends on bitrate and keyframe spacing.
+- Continuous recording, motion recording and live-only viewing share the same camera access controls. The archive supports byte-range requests, displays gaps on the timeline and lets you protect recordings and play them at up to 10× speed. Live playback requires a browser with H.264 and Media Source Extensions support.
+- Web Push is optional. Delivery requires a supported provider and network access. The recorder keeps a local event history. The progressive web app caches only public interface assets.
+
+## Verification
+
+Run these checks from the repository root. You need FFmpeg, ffprobe and a font available to the drawtext filter. Browser tests use Playwright for Python and a local Chrome installation. Packaging tests use resvg-py.
+
+```sh
+cargo build --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --offline -- --include-ignored
+python3 tests/system.py
+python3 tests/panel.py
+python3 packaging/test_package.py -v
+```
+
+The system test creates an isolated directory and a loopback video source. It kills only the test process and decodes each recovered file. It leaves the host network, power supply and cameras undisturbed. The first Rust build fetches dependencies. Once Cargo has cached them, you can build with `CARGO_NET_OFFLINE=true`.
+
+[Architecture](docs/plan.md) · [Failure scenarios](docs/reliability.md) · [Interface](docs/interface.md) · [Security and publication](SECURITY.md)

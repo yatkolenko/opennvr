@@ -1,6 +1,6 @@
 # Recording recovery after failures
 
-This document defines the requirements and acceptance tests for the Rust recording service on DSM. Testing has not yet begun.
+This document defines the requirements and acceptance tests for the Rust recording service on DSM. The [test report](verification.md) covers the tests completed so far. The time limits below remain acceptance criteria.
 
 ## Startup and reconnection
 
