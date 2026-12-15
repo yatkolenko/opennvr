@@ -79,6 +79,7 @@ struct Server {
     sessions: Mutex<HashMap<String, Session>>,
     attempts: Mutex<VecDeque<Instant>>,
     hashing: Semaphore,
+    preview: Arc<Semaphore>,
     edit: tokio::sync::Mutex<()>,
     cookie: String,
 }
@@ -547,6 +548,52 @@ async fn video(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Ap
     Ok(stream::video(file, h).await)
 }
 #[derive(Deserialize)]
+struct Position {
+    at: u64,
+}
+
+async fn video_snapshot(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<Position>,
+) -> Api<Response> {
+    let s = a.auth(&h)?;
+    let clip = a
+        .svc
+        .store
+        .clip(&id)
+        .map_err(internal)?
+        .ok_or(Code::NOT_FOUND)?;
+    s.allow(&clip.camera)?;
+    require(q.at <= clip.end.abs_diff(clip.start))?;
+    // Keep the permit with the CPU work even if a browser abandons a seek.
+    let permit = a
+        .preview
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let file = a.svc.store.file(&clip).map_err(|_| Code::NOT_FOUND)?;
+    let (offset, image) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::media::snapshot(file, q.at)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    a.auth(&h)?.allow(&clip.camera)?;
+    let time = clip.start.saturating_add(offset as i64);
+    Ok((
+        [
+            ("Content-Type", "image/jpeg".to_owned()),
+            ("X-Time", time.to_string()),
+            ("Cache-Control", "private, no-store".to_owned()),
+        ],
+        image,
+    )
+        .into_response())
+}
+#[derive(Deserialize)]
 struct Protect {
     protected: bool,
 }
@@ -657,6 +704,7 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
         sessions: Default::default(),
         attempts: Default::default(),
         hashing: Semaphore::new(2),
+        preview: Arc::new(Semaphore::new(1)),
         edit: Default::default(),
         cookie: cookie.into(),
     });
@@ -675,6 +723,7 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
         .route("/api/notifications", get(notifications))
         .route("/api/push", get(push_info).post(push_update))
         .route("/api/video/{id}", get(video))
+        .route("/api/video/{id}/snapshot", get(video_snapshot))
         .route("/api/video/{id}/protect", post(protect))
         .route("/api/system", get(system).post(limits))
         .fallback(asset)

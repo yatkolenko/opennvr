@@ -18,14 +18,14 @@ function waitFor(target, event, signal) {
 
 // Read one chunk only after the previous chunk has reached the media buffer.
 // Avoid unbounded queues if a device cannot keep up with the live stream.
-async function playStream(video, camera, signal, message, refresh) {
+async function playStream(video, camera, signal, message, refresh, fallback) {
   const MS = window.MediaSource || window.ManagedMediaSource;
-  if (!MS) { message('Браузер не поддерживает прямой эфир'); return; }
+  if (!MS) return fallback(signal);
   const media = new MS();
   const url = URL.createObjectURL(media);
   const controller = new AbortController();
   const cancel = () => controller.abort();
-  let deadline;
+  let deadline, decoderFailure = false;
   function kick() {
     clearTimeout(deadline);
     deadline = setTimeout(cancel, 16000);
@@ -45,8 +45,10 @@ async function playStream(video, camera, signal, message, refresh) {
     if (res.status === 401) refresh();
     if (!res.ok) throw new Error('Stream unavailable');
     const mime = 'video/mp4; codecs="' + res.headers.get('X-Codec') + '"';
-    if (!MS.isTypeSupported(mime)) { message('Кодек не поддерживается браузером'); return; }
+    // Keep the advertised codec string intact, including hvc1 profile/tier.
+    if (!MS.isTypeSupported(mime)) return fallback(signal);
     const source = media.addSourceBuffer(mime);
+    source.addEventListener('error', () => { decoderFailure = true; }, {once:true});
     const reader = res.body.getReader();
     let started = false;
     while (!mediaSignal.aborted) {
@@ -74,9 +76,10 @@ async function playStream(video, camera, signal, message, refresh) {
       }
       kick();
     }
-  } catch {
-    // Cleanup and retry even if the request stopped without a response.
+  } catch (e) {
+    if (e.name === 'NotSupportedError') decoderFailure = true;
   } finally {
+    if (video.error && [3,4].includes(video.error.code)) decoderFailure = true;
     cancel();
     clearTimeout(deadline);
     video.removeEventListener('error', cancel);
@@ -89,10 +92,11 @@ async function playStream(video, camera, signal, message, refresh) {
     URL.revokeObjectURL(url);
   }
   if (signal.aborted) return;
+  if (decoderFailure) return fallback(signal);
   message('Ожидание потока…');
   const retry = setTimeout(() => {
     signal.removeEventListener('abort', stop);
-    if (!signal.aborted) playStream(video, camera, signal, message, refresh);
+    if (!signal.aborted) playStream(video, camera, signal, message, refresh, fallback);
   }, 2500);
   function stop() { clearTimeout(retry); }
   signal.addEventListener('abort', stop, {once:true});
@@ -115,7 +119,8 @@ function focusPlayer(ctx, cam, step) {
   const {el, action, btn, signal, status, modes, stamp, navigate, state} = ctx;
   const video = el('video', {autoplay:true, muted:true, playsinline:true, 'aria-label':cam.name});
   video.muted = true;
-  const stream = el('div', {class:'screen'}, video);
+  const shot = el('canvas', {hidden:true, 'aria-label':'Снимки с камеры'});
+  const stream = el('div', {class:'screen'}, video, shot);
   const note = el('div', {class:'screen-note'});
   const badge = el('span', {class:'badge'});
   const details = el('small', {class:'frame-info'});
@@ -131,7 +136,7 @@ function focusPlayer(ctx, cam, step) {
     scale.textContent = amount + '×';
     minus.disabled = amount === 1;
     plus.disabled = amount === 4;
-    video.style.transform = 'scale(' + amount + ')';
+    video.style.transform = shot.style.transform = 'scale(' + amount + ')';
   }
   zoom(0);
   swipes(stream, step, signal);
@@ -162,18 +167,55 @@ function focusPlayer(ctx, cam, step) {
     const online = !state.offline && (c.status === 'online' || c.status === 'storage');
     note.textContent = online ? caption : status(c);
     badge.textContent = c.status === 'online' && !state.offline && !caption && !c.detector_fallback ? 'Эфир' : status(c);
-    badge.classList.toggle('good', online && c.status !== 'storage');
+    if (video.hidden && online && !c.detector_fallback) badge.textContent = 'Снимки';
+    badge.classList.toggle('good', online && c.status !== 'storage' && !caption);
     rec.hidden = !online || !c.recording;
     const resolution = c.width && c.height && (c.width + ' × ' + c.height);
-    details.textContent = [resolution, modes[c.mode], c.last_frame && 'Кадр ' + stamp(c.last_frame),
+    const frame = video.hidden ? shotTime && 'Снимок ' + stamp(shotTime) : c.last_frame && 'Кадр ' + stamp(c.last_frame);
+    details.textContent = [video.hidden && 'Браузер не воспроизводит поток. Показаны снимки.', resolution, modes[c.mode], frame,
       c.last_saved && 'Запись ' + stamp(c.last_saved)].filter(Boolean).join(' · ');
   }
+  // Only decode snapshots when this browser cannot play the original format.
+  // The thumbnail can reuse the decoded frame, avoiding a second polling loop.
+  let shotTime = null;
   function message(text) { caption = text; update(); }
-  video.onplaying = () => message('');
-  video.onwaiting = () => message('Ожидание кадра…');
-  return {player, update, start(abort) {
+  function snapshots(abort) {
+    if (abort.aborted) return;
+    video.hidden = true;
+    shot.hidden = false;
+    message('Загрузка снимка…');
+    let timer;
+    abort.addEventListener('abort', () => clearTimeout(timer), {once:true});
+    async function read() {
+      if (abort.aborted) return;
+      try {
+        const {blob, time} = await ctx.request(resource(cam,'snapshot'), {binary:true, signal:abort, timeout:5500});
+        const bmp = await createImageBitmap(blob);
+        try {
+          if (abort.aborted) return;
+          shot.width = bmp.width;
+          shot.height = bmp.height;
+          shot.getContext('2d').drawImage(bmp,0,0);
+          shotTime = time || Date.now();
+          message('');
+        } finally { bmp.close(); }
+      } catch {
+        if (!abort.aborted) message('Снимок недоступен');
+      }
+      if (!abort.aborted) timer = setTimeout(read, 1000);
+    }
+    read();
+  }
+  video.onplaying = () => { if (!video.hidden) message(''); };
+  video.onwaiting = () => { if (!video.hidden) message('Ожидание кадра…'); };
+  return {player, update, snapshot() {
+    return video.hidden && shotTime ? {frame:shot, time:shotTime} : null;
+  }, start(abort) {
+    video.hidden = false;
+    shot.hidden = true;
+    shotTime = null;
     message('Подключение…');
-    playStream(video, cam, abort, message, ctx.refresh);
+    playStream(video, cam, abort, message, ctx.refresh, snapshots);
   }};
 }
 
@@ -245,8 +287,9 @@ export function liveView(ctx) {
     }
     async function load(signal) {
       try {
-        const {blob, time:ms} = await ctx.request(resource(cam,'snapshot'), {binary:true, signal, timeout:5500});
-        const bmp = await createImageBitmap(blob);
+        const cached = main && cam.id === active.id && main.snapshot();
+        const {blob, time:ms} = cached || await ctx.request(resource(cam,'snapshot'), {binary:true, signal, timeout:5500});
+        const bmp = cached ? cached.frame : await createImageBitmap(blob);
         if (!signal.aborted) {
           image.width = Math.min(960, bmp.width);
           image.height = Math.round(image.width * bmp.height / bmp.width);
@@ -255,7 +298,7 @@ export function liveView(ctx) {
           note.textContent = '';
           update();
         }
-        bmp.close();
+        if (!cached) bmp.close();
       } catch {
         if (!signal.aborted) { note.textContent = 'Снимок недоступен'; update(); }
       }

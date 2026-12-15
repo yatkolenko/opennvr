@@ -154,6 +154,9 @@ def run(root, server, port):
     assert len(set(c["id"] for c in clips)) == len(clips)
     video = "video/" + clips[0]["id"]
     assert s(video, code=206, Range="bytes=4-7") == b"ftyp"
+    assert s(video + "/snapshot?at=0").startswith(b"\xff\xd8")
+    assert s(video + "/snapshot?at=550").startswith(b"\xff\xd8")
+    s(video + "/snapshot?at=9999999", code=400)
     s(video + "/protect", {"protected": True})
     s("cameras", dict(camera, id=cid, mode="motion", paused=True))
     assert s("cameras")[0]["status"] == "paused"
@@ -166,6 +169,7 @@ def run(root, server, port):
     s("login", viewer)
     assert s("cameras") == []
     s(video, code=404)
+    s(video + "/snapshot?at=0", code=404)
     s("archive" + query, code=404)
     s(f"cameras/{cid}/snapshot", code=404)
     s("system", code=403)

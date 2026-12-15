@@ -48,7 +48,8 @@ def exercise(page, root, port, source):
         assert page.evaluate("""[...document.querySelectorAll('nav button')].every(button =>
             button.clientWidth >= 44 && button.clientHeight >= 44)""")
 
-    errors = []
+    errors, snapshots = [], []
+    page.on("response", lambda r: snapshots.append(r) if "/snapshot?at=" in r.url else None)
     page.on("pageerror", lambda e: errors.append(type(e).__name__))
     page.goto(f"http://127.0.0.1:{port}/")
     page.fill("[autocomplete=one-time-code]", (root / "setup.token").read_text().strip())
@@ -110,6 +111,29 @@ def exercise(page, root, port, source):
     page.context.set_offline(False)
     page.wait_for_selector("video")
     wait('document.querySelector("video")?.currentTime > 0.5')
+    assert not snapshots, "A working native player must not request archive previews"
+
+    # Emulate a browser with no decoder while keeping the real RTSP source,
+    # recording and JPEG endpoint. Only native MP4 playback is intercepted.
+    page.add_init_script("MediaSource.isTypeSupported = () => false")
+    page.route("**/api/video/*", lambda route: route.fulfill(
+        status=200, content_type="video/mp4", body=b"unsupported"))
+    page.reload()
+    page.wait_for_selector('.frame-info:has-text("Снимок")')
+    wait('document.querySelector(".badge")?.innerText === "Снимки"')
+    layout(320, 640)
+    page.click("#tab-archive")
+    page.wait_for_selector(".review:not([hidden])")
+    page.wait_for_selector(".screen canvas:not([hidden])")
+    assert page.locator("a[download]").get_attribute("href").startswith("./api/video/")
+    assert len(snapshots) == 1 and snapshots[0].status == 200
+    start = int(snapshots[0].headers["x-time"])
+    page.click('.review button:has-text("+0,5")')
+    page.wait_for_selector(".screen canvas:not([hidden])")
+    assert len(snapshots) == 2 and snapshots[1].url.endswith("?at=500")
+    assert int(snapshots[1].headers["x-time"]) > start
+    layout(390, 844)
+    layout(1360, 820)
     assert not errors, errors
 
 
@@ -136,7 +160,7 @@ def main():
                     exercise(browser.new_page(), root, port, source)
                 finally:
                     browser.close()
-    print("Panel, live recovery, archive, zones, login and offline shell passed")
+    print("Panel, live recovery, archive, zones, login, offline shell and frame fallback passed")
 
 
 if __name__ == "__main__":

@@ -93,9 +93,11 @@ function connection(c) {
   const reason = c.reason || c.detector_reason;
   if (!reason) return status(c);
   const hint = {
-    codec_h265:'Нужен поток H.264', no_video:'Нет видеодорожки', auth:'Отказ в доступе',
+    codec_h265:'Формат H.265 этого потока недоступен в текущей сборке', no_video:'Нет видеодорожки', auth:'Отказ в доступе',
     tcp_refused:'Соединение отклонено', tcp_unreachable:'Камера вне сети',
-    waiting_key:'Ожидание ключевого кадра', missing_parameters:'Нет параметров H.264',
+    waiting_key:'Ожидание ключевого кадра', missing_parameters:'Нет параметров видеопотока',
+    h264_fmtp:'Нет параметров H.264', h265_fmtp:'Нет параметров H.265',
+    h264_clock:'Частота RTP отличается от 90 кГц', h265_clock:'Частота RTP отличается от 90 кГц',
     describe_timeout:'Нет ответа RTSP', setup_timeout:'Камера не открыла сеанс',
     rtp_timeout:'Кадры не поступают', rtp_eof:'Камера закрыла соединение',
     storage:'Проверьте место на диске и квоту', lag:'Анализ не успевает за потоком',

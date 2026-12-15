@@ -140,6 +140,7 @@ function companion(ctx, layout, primary, bounds, at) {
       }
     }
     if (!file) { note.textContent = 'Нет записи'; return; }
+    if (video.error) { note.textContent = 'Воспроизведение недоступно'; return; }
     note.textContent = '';
     const seconds = (instant - file.start)/1000;
     if (Math.abs(video.currentTime-seconds) > 0.4) video.currentTime = seconds;
@@ -152,11 +153,84 @@ function companion(ctx, layout, primary, bounds, at) {
   return {menu,sync};
 }
 
+// Some browsers accept HEVC in an MP4 container but cannot decode it. Start
+// requesting individual frames only after the native player reports failure.
+function frameReview(ctx, clock) {
+  const {el, btn, request, signal, stamp} = ctx;
+  const canvas = el('canvas', {hidden:true, 'aria-label':'Кадр из архива'});
+  const time = el('output', {});
+  const slider = el('input', {type:'range', min:0, step:1, 'aria-label':'Положение в ролике'});
+  const back = btn('−0,5 с', () => move(offset-500));
+  const next = btn('+0,5 с', () => move(offset+500));
+  const node = el('div', {class:'review', hidden:true},
+    el('small', {}, 'Браузер не воспроизводит ролик. Перемещайтесь по снимкам или скачайте оригинал MP4.'),
+    slider, el('div', {class:'row between wrap'}, back, time, next));
+  let file, offset, timer, active, deadline = 0;
+  function cancel() {
+    clearTimeout(timer);
+    active?.abort();
+    active = null;
+  }
+  function stop() {
+    cancel();
+    file = null;
+    node.hidden = canvas.hidden = true;
+  }
+  function move(value) {
+    if (!file) return;
+    offset = Math.min(+slider.max, Math.max(0, Math.round(value)));
+    slider.value = offset;
+    back.disabled = !offset;
+    next.disabled = offset === +slider.max;
+    clock(file.start + offset);
+    time.textContent = 'Загрузка…';
+    canvas.hidden = true;
+    cancel();
+    // Debounce drag gestures and start no more than two decodes per second.
+    if (!document.hidden && !signal.aborted)
+      timer = setTimeout(load, Math.max(100, deadline - performance.now()));
+  }
+  async function load() {
+    const controller = active = new AbortController();
+    const path = 'video/' + encodeURIComponent(file.id) + '/snapshot?at=' + offset;
+    deadline = performance.now() + 500;
+    try {
+      const shot = await request(path, {binary:true, signal:controller.signal});
+      const image = await createImageBitmap(shot.blob);
+      try {
+        if (controller.signal.aborted) return;
+        canvas.width = image.width;
+        canvas.height = image.height;
+        canvas.getContext('2d').drawImage(image,0,0);
+        canvas.hidden = false;
+        const actual = shot.time ?? (file.start + offset);
+        clock(actual);
+        time.textContent = stamp(actual) + '.' + String(actual % 1000).padStart(3,'0');
+      } finally { image.close(); }
+    } catch {
+      if (!controller.signal.aborted) time.textContent = 'Кадр недоступен';
+    } finally { if (active === controller) active = null; }
+  }
+  slider.oninput = () => move(+slider.value);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cancel();
+    else if (file) move(offset);
+  }, {signal});
+  signal.addEventListener('abort',stop,{once:true});
+  return {node, canvas, stop, show(clip,at) {
+    file = clip;
+    slider.max = Math.max(0, clip.end - clip.start - 1);
+    node.hidden = false;
+    move(at-clip.start);
+  }};
+}
+
 function library(ctx, bounds, files, events) {
   const {root, el, signal, btn, action, select, check, state, time, post, toast, preference, navigate} = ctx;
   const video = el('video', {controls:true, playsinline:true, preload:'metadata','aria-label':ctx.current().name});
   const error = el('div', {class:'screen-note'});
-  const stage = el('div', {class:'playback'}, el('div', {class:'screen'},video,error));
+  const review = frameReview(ctx, clock);
+  const stage = el('div', {class:'playback'}, el('div', {class:'screen'},video,review.canvas,error));
   const now = el('strong', {class:'archive-time'});
   const note = el('span', {class:'transition', role:'status'});
   const range = el('small', {});
@@ -173,7 +247,7 @@ function library(ctx, bounds, files, events) {
   const next = action('next','Следующий ролик',() => open(nextIndex, true));
   const protect = btn('',toggleProtection);
   const download = el('a', {class:'button square', download:true, 'aria-label':'Скачать ролик', title:'Скачать'},ctx.icon('download'));
-  const player = el('section', {class:'player'}, stage,
+  const player = el('section', {class:'player'}, stage, review.node,
     el('div', {class:'player-controls'},
       el('div', {class:'row tight'}, prev, now, next),
       el('div', {class:'row tight'}, speed, download, state.user.admin && protect)),
@@ -242,7 +316,11 @@ function library(ctx, bounds, files, events) {
     note.textContent = '';
     error.textContent = '';
     arrows(i-1,i+1);
+    if (index === i && video.hidden) { review.show(f, at); return; }
     if (index !== i) {
+      review.stop();
+      speed.hidden = video.hidden = false;
+      if (second) second.menu.disabled = false;
       index = i;
       download.href = video.src = videoUrl(f.id);
       video.defaultPlaybackRate = +speed.value;
@@ -253,7 +331,7 @@ function library(ctx, bounds, files, events) {
     clock(at);
     second?.sync();
     if (play) video.play().catch(e => {
-      if (!signal.aborted && e.name !== 'AbortError') note.textContent = 'Нажмите кнопку воспроизведения';
+      if (!signal.aborted && i === index && !video.hidden && e.name !== 'AbortError') note.textContent = 'Нажмите кнопку воспроизведения';
     });
   }
   function seek(at) {
@@ -265,6 +343,7 @@ function library(ctx, bounds, files, events) {
       open(later,true);
       note.textContent = 'Переход к ' + time(files[later].start);
     } else {
+      review.stop();
       clock(at);
       error.textContent = 'Нет записи в ' + time(at);
       note.textContent = later < 0 ? 'Конец записей за день' : 'Следующая запись ' + time(files[later].start);
@@ -273,13 +352,30 @@ function library(ctx, bounds, files, events) {
     }
   }
   video.ontimeupdate = () => {
-    if (index != null && !error.textContent) clock(files[index].start + Math.round(video.currentTime*1000));
+    if (!video.hidden && index != null && !error.textContent) clock(files[index].start + Math.round(video.currentTime*1000));
   };
   video.onplay = () => { error.textContent = ''; arrows(index-1,index+1); };
   video.onratechange = () => {
     if (Object.hasOwn(speeds,video.playbackRate)) speed.value = video.playbackRate;
   };
-  video.onerror = () => { if (!signal.aborted) { error.textContent = 'Не удалось открыть ролик'; ctx.refresh(); } };
+  video.onerror = () => {
+    if (signal.aborted || video.hidden || !video.error) return;
+    if (![3,4].includes(video.error.code)) {
+      error.textContent = 'Не удалось открыть ролик';
+      ctx.refresh();
+      return;
+    }
+    const clip = files[index];
+    video.hidden = speed.hidden = true;
+    release(video);
+    if (second) {
+      second.menu.value = '';
+      second.menu.dispatchEvent(new Event('change'));
+      second.menu.disabled = true;
+    }
+    note.textContent = '';
+    if (instant >= clip.start && instant < clip.end) review.show(clip,instant);
+  };
   video.onended = () => {
     const n = index + 1;
     if (!files[n]) return;
