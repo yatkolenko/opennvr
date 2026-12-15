@@ -120,6 +120,17 @@ fn decoded(path: &Path) -> Vec<String> {
 #[test]
 #[ignore = "requires ffmpeg with libx264 and drawtext, and ffprobe"]
 fn decode_recovered_frames() {
+    verify_recording("libx264", b"avcC");
+}
+
+#[test]
+#[cfg(feature = "hevc")]
+#[ignore = "requires ffmpeg with libx265 and drawtext, and ffprobe"]
+fn decode_recovered_hevc_frames() {
+    verify_recording("libx265", b"hvcC");
+}
+
+fn verify_recording(codec: &str, config: &[u8; 4]) {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source.mp4");
     let part = dir.path().join("clip.mp4.part");
@@ -133,33 +144,43 @@ fn decode_recovered_frames() {
         "testsrc2=size=128x96:rate=10,drawtext={font}text='%{{n}}':fontsize=24:x=8:y=8:fontcolor=white"
     );
     for bframes in ["0", "2"] {
-        run(Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                &input,
-                "-frames:v",
-                "20",
-                "-c:v",
-                "libx264",
-                "-video_track_timescale",
-                "90000",
-                "-g",
-                "10",
-                "-bf",
-                bframes,
-                "-sc_threshold",
-                "0",
-            ])
-            .arg(&source));
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &input,
+            "-frames:v",
+            "20",
+            "-c:v",
+            codec,
+            "-video_track_timescale",
+            "90000",
+            "-g",
+            "10",
+            "-bf",
+            bframes,
+            "-sc_threshold",
+            "0",
+        ]);
+        if codec == "libx265" {
+            command.args([
+                "-x265-params",
+                "pools=none:frame-threads=1:log-level=error:open-gop=0",
+            ]);
+        }
+        run(command.arg(&source));
         let input = fs::read(&source).unwrap();
-        let pos = input.windows(4).position(|s| s == b"avcC").unwrap();
+        let pos = input.windows(4).position(|s| s == config).unwrap();
         let len = u32::from_be_bytes(input[pos - 4..pos].try_into().unwrap()) as usize;
         let init = init(&input[pos + 4..pos + len - 4], 128, 96);
+        assert_eq!(
+            &init[24..28],
+            if codec == "libx265" { b"hvc1" } else { b"avc1" }
+        );
         let packets = run(Command::new("ffprobe")
             .args([
                 "-v",
@@ -203,6 +224,8 @@ fn decode_recovered_frames() {
         };
         assert_eq!(inspect(&mp4).unwrap().duration_ms, count * 100);
         assert_eq!(decoded(&mp4), expected[..count as usize]);
+        let (offset, jpeg) = snapshot(File::open(&mp4).unwrap(), 600).unwrap();
+        assert!(offset.abs_diff(600) <= 500 && jpeg.starts_with(&[255, 216]));
         fs::remove_file(&mp4).unwrap();
     }
 }

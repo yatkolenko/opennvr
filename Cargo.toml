@@ -5,6 +5,12 @@ edition = "2024"
 publish = false
 description = "Local RTSP recorder with crash-recoverable fragmented MP4 archives"
 
+[features]
+hevc = ["retina/h265", "dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"

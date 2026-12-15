@@ -4,6 +4,9 @@ use bytes::Bytes;
 use jpeg_encoder::{ColorType, Encoder};
 use openh264::{decoder::Decoder, formats::YUVSource};
 
+#[cfg(feature = "hevc")]
+mod hevc;
+
 const COLS: usize = 160;
 const ROWS: usize = 120;
 const HALF_SECOND: i64 = 45_000;
@@ -60,6 +63,8 @@ fn contains(vertices: &[[f64; 2]], x: f64, y: f64) -> bool {
 
 pub struct Detector {
     decoder: Option<Decoder>,
+    #[cfg(feature = "hevc")]
+    hevc: Option<hevc::Decoder>,
     avcc: Bytes,
     packet: Vec<u8>,
     last_frame: Option<i64>,
@@ -84,7 +89,9 @@ impl Detector {
                 .collect::<Option<_>>()?
         };
         Some(Self {
-            decoder: Some(Decoder::new().ok()?),
+            decoder: None,
+            #[cfg(feature = "hevc")]
+            hevc: None,
             avcc: Bytes::new(),
             packet: Vec::new(),
             last_frame: None,
@@ -100,6 +107,10 @@ impl Detector {
     /// keyframe sets a fresh baseline without generating a motion event.
     pub fn reset(&mut self) {
         self.decoder = None;
+        #[cfg(feature = "hevc")]
+        {
+            self.hevc = None;
+        }
         self.avcc = Bytes::new();
         self.last_frame = None;
         self.last_sample = None;
@@ -113,8 +124,24 @@ impl Detector {
         {
             self.reset();
         }
-        if self.last_frame.is_none() && !f.key {
-            return None;
+        if self.last_frame.is_none() {
+            if !f.key {
+                return None;
+            }
+            self.last_sample = None;
+        }
+        #[cfg(feature = "hevc")]
+        if self.hevc.is_some() || (self.last_frame.is_none() && crate::source::is_hevc(&f.avcc)) {
+            if f.data.is_empty() {
+                self.reset();
+                return None;
+            }
+            if self.hevc.is_none() {
+                self.hevc = Some(hevc::Decoder::new(&f.avcc)?);
+            }
+            self.avcc = f.avcc.clone();
+            self.last_frame = Some(f.pts);
+            return self.sample_hevc(&f.data, f.pts);
         }
         if annex_b(f, &mut self.packet).is_none() {
             self.reset();
@@ -140,14 +167,59 @@ impl Detector {
         }
         let jpeg = preview(&image, &mut self.pixels)?;
         luma_grid(&image, &mut self.current);
+        Some(self.compare(jpeg, f.pts))
+    }
+
+    /// Display timestamp of the most recently returned preview in 90 kHz ticks.
+    pub fn sample_pts(&self) -> Option<i64> {
+        self.last_sample
+    }
+
+    /// Drain the first delayed HEVC picture at the end of a short scrub
+    /// request. Only call this after the final packet if sample yielded none.
+    pub fn finish_sample(&mut self) -> Option<(Bytes, bool)> {
+        #[cfg(feature = "hevc")]
+        if self.hevc.is_some() {
+            let picture = self.sample_hevc(&[], 0);
+            let pts = self.last_sample;
+            self.reset();
+            self.last_sample = pts;
+            return picture;
+        }
+        None
+    }
+
+    #[cfg(feature = "hevc")]
+    fn sample_hevc(&mut self, data: &[u8], pts: i64) -> Option<(Bytes, bool)> {
+        let decoder = self.hevc.as_mut()?;
+        let shown = match decoder.push(data, pts) {
+            Ok(pts) => pts?,
+            Err(()) => {
+                self.reset();
+                return None;
+            }
+        };
+        if self
+            .last_sample
+            .is_some_and(|last| shown.saturating_sub(last) < HALF_SECOND)
+        {
+            return None;
+        }
+        let image = decoder.picture()?;
+        let jpeg = preview(&image, &mut self.pixels)?;
+        luma_grid(&image, &mut self.current);
+        Some(self.compare(jpeg, shown))
+    }
+
+    fn compare(&mut self, jpeg: Bytes, pts: i64) -> (Bytes, bool) {
         let motion = self.last_sample.is_some()
             && self
                 .zones
                 .iter()
                 .any(|zone| zone.changed(&self.previous, &self.current));
         std::mem::swap(&mut self.previous, &mut self.current);
-        self.last_sample = Some(f.pts);
-        Some((jpeg, motion))
+        self.last_sample = Some(pts);
+        (jpeg, motion)
     }
 }
 
@@ -238,6 +310,9 @@ fn append_nal<'a>(out: &mut Vec<u8>, data: &'a [u8], len: usize) -> Option<&'a [
     out.extend_from_slice(nal);
     Some(remaining)
 }
+
+#[cfg(all(test, feature = "hevc"))]
+mod hevc_tests;
 
 #[cfg(test)]
 mod tests {

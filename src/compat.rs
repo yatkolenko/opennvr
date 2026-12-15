@@ -1,4 +1,4 @@
-//! Narrow RTSP/1.0 compatibility path for anonymous H.264 cameras with
+//! Narrow RTSP/1.0 compatibility path for anonymous H.264/H.265 cameras with
 //! nonstandard SDP or response headers. One TCP connection, no redirects,
 //! authentication, additional sessions, logging or retry loop here.
 use crate::source::{Event, Frame, Input};
@@ -100,11 +100,20 @@ fn track(body: &[u8]) -> Result<Track> {
             if let Some(value) = item.strip_prefix("a=rtpmap:") {
                 let mut words = value.split_ascii_whitespace();
                 let pt = words.next().and_then(|s| s.parse::<u8>().ok());
-                let name = words.next().unwrap_or("").split('/').next().unwrap_or("");
+                let mut format = words.next().unwrap_or("").split('/');
+                let name = format.next().unwrap_or("");
+                let clock = format.next().unwrap_or("90000");
                 has_map = true;
                 match name.to_ascii_lowercase().as_str() {
-                    "h264" | "h.264" => payload = pt,
-                    "h265" | "h.265" | "hevc" => fallback = "codec_h265",
+                    "h264" | "h.264" => payload = pt.map(|p| (p, false)),
+                    "h265" | "h.265" | "hevc" | "h265+" if cfg!(feature = "hevc") => {
+                        if clock == "90000" {
+                            payload = pt.map(|p| (p, true));
+                        } else {
+                            fallback = "h265_clock";
+                        }
+                    }
+                    "h265" | "h.265" | "hevc" | "h265+" => fallback = "codec_h265",
                     _ => fallback = "codec_unsupported",
                 }
             }
@@ -112,13 +121,18 @@ fn track(body: &[u8]) -> Result<Track> {
                 fmtps.push(value.trim());
             }
         }
-        let Some(pt) = payload
-            .or(default.filter(|&pt| !has_map && pt >= 96))
-            .filter(|&pt| pt <= 127)
+        let Some((pt, hevc)) = payload
+            .or(default
+                .filter(|&pt| !has_map && pt >= 96)
+                .map(|p| (p, false)))
+            .filter(|&(pt, _)| pt <= 127)
         else {
             continue;
         };
-        let mut video = Video::default();
+        let mut video = Video {
+            hevc,
+            ..Video::default()
+        };
         for attr in fmtps {
             let Some((id, params)) = attr.split_once(char::is_whitespace) else {
                 continue;
@@ -130,7 +144,13 @@ fn track(body: &[u8]) -> Result<Track> {
                 let Some((name, data)) = p.split_once('=') else {
                     continue;
                 };
-                if !name.trim().eq_ignore_ascii_case("sprop-parameter-sets") {
+                let name = name.trim().to_ascii_lowercase();
+                if hevc && name == "sprop-max-don-diff" && data.trim() != "0" {
+                    return Err("compat_payload");
+                }
+                if name != "sprop-parameter-sets"
+                    && !(hevc && matches!(name.as_str(), "sprop-vps" | "sprop-sps" | "sprop-pps"))
+                {
                     continue;
                 }
                 for enc in data.split(',').map(str::trim) {
@@ -138,7 +158,11 @@ fn track(body: &[u8]) -> Result<Track> {
                         .decode(enc)
                         .or_else(|_| STANDARD_NO_PAD.decode(enc))
                         && let Some(&head) = nal.first()
-                        && matches!(head & 31, 7 | 8)
+                        && if hevc {
+                            matches!(head >> 1, 32..=34)
+                        } else {
+                            matches!(head & 31, 7 | 8)
+                        }
                     {
                         let _ = video.nal(&nal);
                     }
@@ -354,6 +378,8 @@ impl Wire {
 
 #[derive(Default)]
 struct Video {
+    hevc: bool,
+    vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
     avcc: Bytes,
@@ -373,20 +399,25 @@ struct Video {
 }
 
 impl Video {
+    fn missing_parameters(&self) -> bool {
+        self.sps.is_empty() || self.pps.is_empty() || self.hevc && self.vps.is_empty()
+    }
+
     fn nal(&mut self, nal: &[u8]) -> Result<()> {
         let head = *nal.first().ok_or("compat_nal")?;
-        if head & 128 != 0 || nal.len() < 2 {
+        if head & 128 != 0 || nal.len() < 2 || self.hevc && (nal.len() < 3 || nal[1] & 7 == 0) {
             return Err("compat_nal");
         }
-        match head & 31 {
-            7 | 8 => {
+        let kind = if self.hevc { head >> 1 } else { head & 31 };
+        match (self.hevc, kind) {
+            (false, 7 | 8) | (true, 32..=34) => {
                 if nal.len() > u16::MAX as usize {
                     return Err("compat_nal");
                 }
-                let target = if head & 31 == 7 {
-                    &mut self.sps
-                } else {
-                    &mut self.pps
+                let target = match kind {
+                    32 => &mut self.vps,
+                    7 | 33 => &mut self.sps,
+                    _ => &mut self.pps,
                 };
                 if target.as_slice() != nal {
                     *target = nal.to_vec();
@@ -394,23 +425,53 @@ impl Video {
                     self.started = false;
                 }
             }
-            kind @ (1..=6) => {
+            (false, 1..=6) | (true, 0..=31 | 39 | 40) => {
                 if self.sample.len() + 4 + nal.len() > LIMIT {
                     return Err("frame_size");
                 }
-                self.picture |= kind <= 5;
-                self.key |= kind == 5;
+                self.picture |= if self.hevc { kind <= 31 } else { kind <= 5 };
+                self.key |= if self.hevc {
+                    (16..=21).contains(&kind)
+                } else {
+                    kind == 5
+                };
                 self.sample
                     .extend_from_slice(&(nal.len() as u32).to_be_bytes());
                 self.sample.extend_from_slice(nal);
             }
-            9..=23 => {}
+            (false, 9..=23) | (true, 35..=38 | 41..=47) => {}
             _ => return Err("compat_nal"),
         }
         Ok(())
     }
 
     fn config(&mut self) -> Result<()> {
+        if self.hevc {
+            // Reuse Retina's SPS/PPS validation, crop calculation and hvcC
+            // generator also when parameter sets arrived only in-band.
+            use retina::codec::{Depacketizer, ParametersRef};
+            let fmtp = format!(
+                "sprop-vps={};sprop-sps={};sprop-pps={}",
+                STANDARD.encode(&self.vps),
+                STANDARD.encode(&self.sps),
+                STANDARD.encode(&self.pps),
+            );
+            let decoder = Depacketizer::new("video", "h265", 90_000, None, Some(&fmtp))
+                .map_err(|_| "h265_fmtp")?;
+            let Some(ParametersRef::Video(params)) = decoder.parameters() else {
+                return Err("h265_fmtp");
+            };
+            if !crate::source::is_hevc(params.extra_data()) {
+                return Err("h265_fmtp");
+            }
+            let (w, h) = params.pixel_dimensions();
+            if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || w * h > 16_777_216 {
+                return Err("dimensions");
+            }
+            self.dimensions = (w as u16, h as u16);
+            self.avcc = Bytes::copy_from_slice(params.extra_data());
+            return Ok(());
+        }
         if self.sps.len() < 4 || self.pps.len() < 2 {
             return Err("missing_parameters");
         }
@@ -439,7 +500,7 @@ impl Video {
             return Ok(None);
         }
         if self.avcc.is_empty() {
-            if self.sps.is_empty() || self.pps.is_empty() {
+            if self.missing_parameters() {
                 self.sample.clear();
                 return Ok(None);
             }
@@ -477,13 +538,24 @@ impl Video {
 
     fn payload(&mut self, data: &[u8]) -> Result<()> {
         let first = *data.first().ok_or("compat_rtp")?;
-        if first & 128 != 0 || first & 31 != 28 && !self.fragment.is_empty() {
+        // RFC 6184 FU-A and RFC 7798 FU have the same start/end flags,
+        // with different NAL headers. HEVC interleaving with DONL is excluded
+        // at SDP negotiation so both aggregation formats use plain lengths.
+        let (kind, header_size, fu, ap) = if self.hevc {
+            if data.len() < 3 || data[1] & 7 == 0 {
+                return Err("compat_payload");
+            }
+            (first >> 1, 2, 49, 48)
+        } else {
+            (first & 31, 1, 28, 24)
+        };
+        if first & 128 != 0 || kind != fu && !self.fragment.is_empty() {
             return Err("compat_fu");
         }
-        match first & 31 {
-            1..=23 => self.nal(data),
-            24 => {
-                let mut rest = &data[1..];
+        match kind {
+            k if k < ap => self.nal(data),
+            k if k == ap => {
+                let mut rest = &data[header_size..];
                 while !rest.is_empty() {
                     let (len, body) = rest.split_at_checked(2).ok_or("compat_stap")?;
                     let n = usize::from(u16::from_be_bytes([len[0], len[1]]));
@@ -493,30 +565,35 @@ impl Video {
                 }
                 Ok(())
             }
-            28 if data.len() > 2 => {
-                let flags = data[1];
-                let kind = flags & 31;
+            k if k == fu && data.len() > header_size + 1 => {
+                let flags = data[header_size];
                 let start = flags & 128 != 0;
                 let end = flags & 64 != 0;
-                let header = (first & 0xe0) | kind;
-                if start && end || !(1..=23).contains(&kind) {
+                let kind = flags & if self.hevc { 63 } else { 31 };
+                let header = if self.hevc {
+                    [(first & 1) | (kind << 1), data[1]]
+                } else {
+                    [(first & 0xe0) | kind, 0]
+                };
+                let header = &header[..header_size];
+                if start && end || kind >= ap || !self.hevc && kind == 0 {
                     return Err("compat_fu");
                 }
                 if start {
                     if !self.fragment.is_empty() {
                         return Err("compat_fu");
                     }
-                    self.fragment.push(header);
+                    self.fragment.extend_from_slice(header);
                 } else if self.fragment.is_empty() && !self.started {
                     // A join may land in the middle of a fragmented NAL.
                     return Ok(());
-                } else if self.fragment.first() != Some(&header) {
+                } else if !self.fragment.starts_with(header) {
                     return Err("compat_fu");
                 }
                 if self.fragment.len() + self.sample.len() + data.len() > LIMIT {
                     return Err("frame_size");
                 }
-                self.fragment.extend_from_slice(&data[2..]);
+                self.fragment.extend_from_slice(&data[header_size + 1..]);
                 if end {
                     let nal = std::mem::take(&mut self.fragment);
                     self.nal(&nal)?;
@@ -619,7 +696,7 @@ pub async fn receive(input: &Input, tx: &mpsc::Sender<Event>, received: &mut boo
             "frozen"
         } else if track.video.started {
             "stalled"
-        } else if track.video.sps.is_empty() || track.video.pps.is_empty() {
+        } else if track.video.missing_parameters() {
             "missing_parameters"
         } else {
             "waiting_key"
@@ -689,15 +766,60 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "hevc")]
+    fn hevc_in_band_and_sdp_parameters_match_with_fragmented_idr() {
+        let sets = [
+            "QAEMAf//AWAAAAMAkAAAAwAAAwA8ugJA",
+            "QgEBAWAAAAMAkAAAAwAAAwA8oAoIDxZbpKTC4BAAAAMAEAAAAwCggA==",
+            "RAHAcYES",
+        ];
+        let mut ap = vec![48 << 1, 1];
+        for set in sets {
+            let bytes = STANDARD.decode(set).unwrap();
+            ap.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            ap.extend(bytes);
+        }
+        let mut config = None;
+        for in_band in [true, false] {
+            let mut sdp = "m=video 0 RTP/AVP 96\na=rtpmap:96 HEVC/90000\n".to_string();
+            if !in_band {
+                sdp.push_str(&format!(
+                    "a=fmtp:96 sprop-vps={};sprop-sps={};sprop-pps={}\n",
+                    sets[0], sets[1], sets[2]
+                ));
+            }
+            let mut v = track(sdp.as_bytes()).unwrap().video;
+            if in_band {
+                v.payload(&ap).unwrap();
+            }
+            assert!(!v.missing_parameters());
+            let mut feed = |seq, m, p: &[u8]| v.packet(&packet(seq, 1, m, p), 96);
+            assert!(feed(7, false, &[98, 1, 0x94, 0xad]).unwrap()[1].is_none());
+            let frame = feed(8, true, &[98, 1, 0x54, 0xe0]).unwrap()[1]
+                .take()
+                .unwrap();
+            assert_eq!((frame.width, frame.height), (320, 240));
+            assert!(frame.key && crate::source::is_hevc(&frame.avcc));
+            assert_eq!(&frame.data[..], &[0, 0, 0, 4, 0x28, 1, 0xad, 0xe0]);
+            assert_eq!(config.get_or_insert(frame.avcc.clone()), &frame.avcc);
+            assert_eq!(v.payload(&[96, 1, 0, 10, 0]), Err("compat_stap"));
+            assert_eq!(v.payload(&[98, 1, 0xd4, 1]), Err("compat_fu"));
+            assert_eq!(v.payload(&[98, 0, 0x94, 1]), Err("compat_payload"));
+        }
+    }
+
+    #[test]
     fn malformed_lengths_and_foreign_streams_are_rejected() {
         let mut v = Video::default();
         assert_eq!(v.payload(&[24, 0, 9, 7]), Err("compat_stap"));
         assert_eq!(v.payload(&[0x7c, 0xc5, 0x42]), Err("compat_fu"));
         assert_eq!(v.packet(&[0; 11], 96).err(), Some("compat_rtp"));
-        assert_eq!(
-            track(b"m=video 0 RTP/AVP 96\na=rtpmap:96 H265/90000").err(),
-            Some("codec_h265")
-        );
+        let h265 = track(b"m=video 0 RTP/AVP 96\na=rtpmap:96 H265/90000");
+        if cfg!(feature = "hevc") {
+            assert!(h265.unwrap().video.hevc);
+        } else {
+            assert_eq!(h265.err(), Some("codec_h265"));
+        }
         let base = Url::parse(&rtsp(8554).url).unwrap();
         assert_eq!(
             control(&base, "trackID=1").unwrap().path(),

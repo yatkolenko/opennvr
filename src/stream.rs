@@ -22,6 +22,26 @@ use tokio_util::io::ReaderStream;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
 
+// Use the profile the camera supplied. Guessing a fixed Main profile prevents
+// browsers from selecting a hardware decoder for some HEVC recordings.
+fn codec_string(config: &[u8]) -> String {
+    if !crate::source::is_hevc(config) {
+        return format!("avc1.{:02X}{:02X}{:02X}", config[1], config[2], config[3]);
+    }
+    let space = ["", "A", "B", "C"][usize::from(config[1] >> 6)];
+    let profile = config[1] & 31;
+    let compatibility = u32::from_be_bytes(config[2..6].try_into().unwrap()).reverse_bits();
+    let tier = if config[1] & 0x20 == 0 { 'L' } else { 'H' };
+    let level = config[12];
+    let mut result = format!("hvc1.{space}{profile}.{compatibility:X}.{tier}{level}");
+    let constraints = &config[6..12];
+    let last = constraints.iter().rposition(|&b| b != 0).unwrap_or(0);
+    for b in &constraints[..=last] {
+        result.push_str(&format!(".{b:02X}"));
+    }
+    result
+}
+
 pub async fn live(feed: Feed, valid: impl Fn() -> bool + Send + 'static) -> Response {
     subscribe(feed.live.subscribe(), valid).await
 }
@@ -51,10 +71,7 @@ async fn subscribe(
     if init.is_empty() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let codec = format!(
-        "avc1.{:02X}{:02X}{:02X}",
-        first.avcc[1], first.avcc[2], first.avcc[3]
-    );
+    let codec = codec_string(&first.avcc);
     let mut checked = Instant::now();
     let stream = async_stream::stream! {
         yield Ok::<Bytes, Infallible>(init.into());

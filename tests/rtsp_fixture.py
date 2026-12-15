@@ -16,8 +16,8 @@ disconnect  close the current session once
 jump        jump the RTP clock forward once
 auth        reject DESCRIBE with 401
 
-The numbered sequence repeats every ten seconds. FFmpeg needs libx264,
-but no fonts, camera, media files, or network access.
+The numbered sequence repeats every ten seconds. FFmpeg needs libx264
+(or libx265 with --hevc), but no fonts, camera, media files, or network access.
 """
 
 import argparse
@@ -54,20 +54,24 @@ def picture(index):
     return luma + bytes([128]) * (WIDTH * HEIGHT // 2)
 
 
-def encode(ffmpeg):
+def encode(ffmpeg, hevc=False):
+    codec = "libx265" if hevc else "libx264"
+    options = "pools=none:frame-threads=1:log-level=error:open-gop=0" if hevc else "threads=1"
     frames = b"".join(picture(i) for i in range(100))
     bitstream = subprocess.run([
         ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
         "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "pipe:0",
-        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-x264-params", f"threads=1:aud=1:repeat-headers=1:keyint={FPS}:scenecut=0",
-        "-f", "h264", "pipe:1",
+        "-an", "-c:v", codec, "-preset", "ultrafast", "-tune", "zerolatency",
+        "-x265-params" if hevc else "-x264-params",
+        f"{options}:aud=1:repeat-headers=1:keyint={FPS}:scenecut=0",
+        "-f", "hevc" if hevc else "h264", "pipe:1",
     ], input=frames, stdout=subprocess.PIPE, check=True).stdout
     units = []
     for nal in re.split(b"\x00\x00+\x01", bitstream):
         if not nal:
             continue
-        if nal[0] & 31 == 9:  # Access unit delimiter.
+        delimiter = (nal[0] >> 1) & 63 == 35 if hevc else nal[0] & 31 == 9
+        if delimiter:
             units.append([])
         else:
             units[-1].append(nal)
@@ -75,16 +79,22 @@ def encode(ffmpeg):
     return units
 
 
-def packets(unit):
-    """RFC 6184 single NAL unit and FU-A payloads."""
+def packets(unit, hevc=False):
+    """RFC 6184 and RFC 7798 single NAL units and fragmentation units."""
+    header = 2 if hevc else 1
+    step = 1200 - header - 1
     for nal in unit:
         if len(nal) <= 1200:
             yield nal
             continue
-        for start in range(1, len(nal), 1198):
-            end = min(start + 1198, len(nal))
-            flags = (128 if start == 1 else 0) | (64 if end == len(nal) else 0)
-            yield bytes([(nal[0] & 224) | 28, flags | (nal[0] & 31)]) + nal[start:end]
+        for start in range(header, len(nal), step):
+            end = min(start + step, len(nal))
+            flags = (128 if start == header else 0) | (64 if end == len(nal) else 0)
+            if hevc:
+                yield bytes([(nal[0] & 129) | (49 << 1), nal[1],
+                             flags | ((nal[0] >> 1) & 63)]) + nal[start:end]
+            else:
+                yield bytes([(nal[0] & 224) | 28, flags | (nal[0] & 31)]) + nal[start:end]
 
 
 class Fixture:
@@ -93,16 +103,23 @@ class Fixture:
         self.stats = args.stats
         self.counts = dict(attempts=0, plays=0, active=0, peak=0)
         self.once = None
-        units = encode(args.ffmpeg)
-        self.frames = [list(packets(unit)) for unit in units]
-        params = [base64.b64encode(nal).decode("ascii") for nal in units[0]
-                  if nal[0] & 31 in (7, 8)]
+        units = encode(args.ffmpeg, args.hevc)
+        self.frames = [list(packets(unit, args.hevc)) for unit in units]
+        codec = "H265" if args.hevc else "H264"
+        if args.hevc:
+            names = {32: "vps", 33: "sps", 34: "pps"}
+            params = ";".join("sprop-" + names[(nal[0] >> 1) & 63] + "="
+                              + base64.b64encode(nal).decode("ascii") for nal in units[0]
+                              if (nal[0] >> 1) & 63 in names)
+        else:
+            params = "packetization-mode=1;sprop-parameter-sets=" + ",".join(
+                base64.b64encode(nal).decode("ascii") for nal in units[0]
+                if nal[0] & 31 in (7, 8))
         self.sdp = (
             "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Synthetic\r\n"
             "c=IN IP4 127.0.0.1\r\nt=0 0\r\na=control:*\r\n"
-            "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
-            "a=fmtp:96 packetization-mode=1;sprop-parameter-sets="
-            + ",".join(params) + "\r\na=control:trackID=0\r\n"
+            f"m=video 0 RTP/AVP 96\r\na=rtpmap:96 {codec}/90000\r\n"
+            f"a=fmtp:96 {params}\r\na=control:trackID=0\r\n"
         ).encode("ascii")
 
     def mode(self):
@@ -211,6 +228,7 @@ class Fixture:
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hevc", action="store_true")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--port", type=int, default=18554)
     parser.add_argument("--control", type=Path)

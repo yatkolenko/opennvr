@@ -1,4 +1,4 @@
-//! Single-track fragmented MP4, 90 kHz timescale, AVCC samples in decode order.
+//! Single-track fragmented MP4, 90 kHz timescale, AVC or HEVC in decode order.
 //! Both the initialization segment and media segments can go directly to MSE.
 //! A trailing `free` box inside moov/moof holds integrity checks ignored by players.
 
@@ -15,7 +15,7 @@ const MATRIX: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
 
 #[derive(Clone, Debug)]
 pub struct Sample {
-    /// An H.264 access unit with a four-byte length before each NAL.
+    /// An H.264 or H.265 access unit with a four-byte length before each NAL.
     pub data: Bytes,
     /// Presentation timestamp relative to the file, in 90 kHz ticks.
     pub pts: i64,
@@ -59,10 +59,11 @@ fn integrity(out: &mut Vec<u8>, samples: &[Sample]) {
 
 /// Build a video initialization segment. Returns an empty buffer on invalid input.
 pub fn init(avcc: &[u8], width: u16, height: u16) -> Vec<u8> {
+    let hevc = crate::source::is_hevc(avcc);
     if avcc.len() < 7
         || avcc.len() > MAX_INIT - 1024
         || avcc[0] != 1
-        || avcc[4] & 3 != 3
+        || (!hevc && avcc[4] & 3 != 3)
         || width == 0
         || height == 0
     {
@@ -70,7 +71,9 @@ pub fn init(avcc: &[u8], width: u16, height: u16) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(640 + avcc.len());
     atom(&mut out, b"ftyp", |o| {
-        o.put_slice(b"iso6\0\0\0\x01iso6isomavc1mp41")
+        o.put_slice(b"iso6\0\0\0\x01iso6isom");
+        o.put_slice(if hevc { b"hvc1" } else { b"avc1" });
+        o.put_slice(b"mp41");
     });
     atom(&mut out, b"moov", |o| {
         atom(o, b"mvhd", |o| {
@@ -116,9 +119,10 @@ pub fn init(avcc: &[u8], width: u16, height: u16) -> Vec<u8> {
 }
 
 fn sample_table(out: &mut Vec<u8>, avcc: &[u8], width: u16, height: u16) {
+    let hevc = crate::source::is_hevc(avcc);
     atom(out, b"stsd", |o| {
         words(o, &[0, 1]);
-        atom(o, b"avc1", |o| {
+        atom(o, if hevc { b"hvc1" } else { b"avc1" }, |o| {
             words(o, &[0, 1, 0, 0, 0, 0]);
             o.put_u16(width);
             o.put_u16(height);
@@ -127,7 +131,9 @@ fn sample_table(out: &mut Vec<u8>, avcc: &[u8], width: u16, height: u16) {
             o.put_bytes(0, 32);
             o.put_u16(24);
             o.put_u16(0xffff);
-            atom(o, b"avcC", |o| o.put_slice(avcc));
+            atom(o, if hevc { b"hvcC" } else { b"avcC" }, |o| {
+                o.put_slice(avcc)
+            });
         });
     });
     for name in [b"stts", b"stsc", b"stco"] {

@@ -1,0 +1,8 @@
+#!/bin/sh
+# FFmpeg probes the compiler without input files. With plain -v Zig otherwise
+# tries to link an empty executable and spends time rebuilding CRT components.
+case "$*" in
+    -v|--version) exec zig cc --version ;;
+    --vsn|-V|-\?|'' ) exit 1 ;;
+esac
+exec zig cc -target x86_64-linux-musl -mcpu=baseline "-ffile-prefix-map=$HOME=/builder" "-ffile-prefix-map=$PWD=/ffbuild" "$@"

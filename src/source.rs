@@ -1,4 +1,4 @@
-//! One H.264 RTSP/TCP session per worker. Only fixed reason codes cross the
+//! One H.264 or H.265 RTSP/TCP session per worker. Only fixed reason codes cross the
 //! error boundary. Retina errors can include the full request and peer address.
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -30,14 +30,61 @@ pub struct Input {
 
 #[derive(Clone)]
 pub struct Frame {
-    /// Four-byte length-prefixed H.264 NAL units, without inline SPS and PPS.
+    /// Four-byte length-prefixed NAL units without inline parameter sets.
     pub data: Bytes,
+    /// The avcC (H.264) or hvcC (H.265) payload, excluding the MP4 box header.
     pub avcc: Bytes,
     pub width: u16,
     pub height: u16,
     /// Extended RTP presentation timestamp at 90 kHz, relative to session start.
     pub pts: i64,
     pub key: bool,
+}
+
+/// Identify a four-byte-length HEVC decoder configuration. AVC and HEVC
+/// records share a version and can even share the byte at offset four. Check
+/// the reserved bits and walk the entire VPS/SPS/PPS arrays instead.
+pub fn is_hevc(config: &[u8]) -> bool {
+    if config.len() < 23
+        || config[0] != 1
+        || config[13] & 0xf0 != 0xf0
+        || config[15] & 0xfc != 0xfc
+        || config[16] & 0xfc != 0xfc
+        || config[17] & 0xf8 != 0xf8
+        || config[18] & 0xf8 != 0xf8
+        || config[21] & 3 != 3
+    {
+        return false;
+    }
+    let mut arrays = &config[23..];
+    let mut seen = 0;
+    for _ in 0..config[22] {
+        let [kind, hi, lo, rest @ ..] = arrays else {
+            return false;
+        };
+        let ty = kind & 0x3f;
+        let count = u16::from_be_bytes([*hi, *lo]);
+        if kind & 0x40 != 0 || count == 0 {
+            return false;
+        }
+        match ty {
+            32..=34 => seen |= 1 << (ty - 32),
+            39 | 40 => {} // Optional SEI.
+            _ => return false,
+        }
+        arrays = rest;
+        for _ in 0..count {
+            let [hi, lo, rest @ ..] = arrays else {
+                return false;
+            };
+            let size = usize::from(u16::from_be_bytes([*hi, *lo]));
+            if size < 3 || size > rest.len() || rest[0] >> 1 != ty || rest[1] & 7 == 0 {
+                return false;
+            }
+            arrays = &rest[size..];
+        }
+    }
+    seen == 7 && arrays.is_empty()
 }
 
 pub enum Event {
@@ -190,6 +237,8 @@ async fn connect(input: &Input) -> Result<(Demuxed, usize), &'static str> {
             unsupported = match stream.encoding_name() {
                 "h264" if stream.clock_rate_hz() == CLOCK => return true,
                 "h264" => "h264_clock",
+                "h265" if cfg!(feature = "hevc") && stream.clock_rate_hz() == CLOCK => return true,
+                "h265" if cfg!(feature = "hevc") => "h265_clock",
                 "h265" | "hevc" | "h.265" | "h265+" => "codec_h265",
                 "jpeg" | "mjpeg" => "codec_mjpeg",
                 _ => "codec_unsupported",
@@ -197,6 +246,7 @@ async fn connect(input: &Input) -> Result<(Demuxed, usize), &'static str> {
             false
         })
         .ok_or(unsupported)?;
+    let hevc = session.streams()[index].encoding_name() == "h265";
     let setup = SetupOptions::default()
         .transport(Transport::Tcp(Default::default()))
         .frame_format(FrameFormat::MP4);
@@ -211,7 +261,8 @@ async fn connect(input: &Input) -> Result<(Demuxed, usize), &'static str> {
         .await
         .map_err(|_| "play_timeout")?
         .map_err(|e| Phase::Play.classify(e))?;
-    Ok((playing.demuxed().map_err(|_| "h264_fmtp")?, index))
+    let reason = if hevc { "h265_fmtp" } else { "h264_fmtp" };
+    Ok((playing.demuxed().map_err(|_| reason)?, index))
 }
 
 struct Watchdog {
@@ -259,6 +310,7 @@ async fn receive(
     received: &mut bool,
 ) -> Result<(), &'static str> {
     let (mut stream, index) = connect(input).await?;
+    let hevc = stream.streams()[index].encoding_name() == "h265";
     let mut watchdog = Watchdog::new();
     let mut avcc = Bytes::new();
     let mut need_key = true;
@@ -299,6 +351,9 @@ async fn receive(
             continue;
         }
         if need_key {
+            if hevc && !is_hevc(params.extra_data()) {
+                return Err("h265_fmtp");
+            }
             avcc = Bytes::copy_from_slice(params.extra_data());
             need_key = false;
         }
@@ -358,6 +413,7 @@ async fn supervise(input: Input, tx: &mpsc::Sender<Event>, mut wake: watch::Rece
             && input.username.is_empty()
             && input.password.is_empty()
             && (compatibility
+                || (cfg!(feature = "hevc") && reason == "codec_h265")
                 || matches!(
                     reason,
                     "describe_sdp"
@@ -378,6 +434,7 @@ async fn supervise(input: Input, tx: &mpsc::Sender<Event>, mut wake: watch::Rece
                         | "waiting_key"
                         | "missing_parameters"
                         | "h264_fmtp"
+                        | "h265_fmtp"
                         | "no_video"
                         | "loss"
                 ))

@@ -94,10 +94,11 @@ class CopyrightText(HTMLParser):
         self.text.append(data)
 
 
-def generate(zig_lib):
+def generate(zig_lib, hevc_dir=None):
     rust = Path(run("rustc", "--print", "sysroot")) / "share/doc/rust"
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
-                              "--filter-platform", TARGET))
+                              "--filter-platform", TARGET,
+                              *(["--features", "hevc"] if hevc_dir else [])))
     root = metadata["resolve"]["root"]
     lines = [
         f"OpenNVR third-party notices for {TARGET}",
@@ -112,6 +113,16 @@ def generate(zig_lib):
         refs = [texts.setdefault(text, len(texts) + 1) for text in notices]
         lines.append(component + "  " + " ".join(f"[{n}]" for n in refs))
 
+    if hevc_dir:
+        license_text = read(hevc_dir / "lib/FFmpeg-LGPL-2.1.txt")
+        if "GNU LESSER GENERAL PUBLIC LICENSE" not in license_text:
+            raise ValueError("Missing FFmpeg license")
+        add("FFmpeg 8.1.4 libavcodec and libavutil (LGPL-2.1-or-later)", [
+            "Copyright (c) the FFmpeg developers. HEVC decoding only.\n"
+            "Source: https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz\n"
+            "Build and relink instructions in packaging/hevc/README.md",
+            license_text,
+        ])
     for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
         if package["id"] == root:
             continue
@@ -136,13 +147,14 @@ def generate(zig_lib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--hevc-dir", type=Path, help="Path to the HEVC target libraries")
     parser.add_argument("--zig-lib", type=Path, help="Zig lib directory, defaults to zig env")
     args = parser.parse_args()
     zig_lib = args.zig_lib or Path(json.loads(run("zig", "env"))["lib_dir"])
-    text = generate(zig_lib)
+    text = generate(zig_lib, args.hevc_dir)
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(text, encoding="utf-8")
-    print("Review source-built H.264 patent terms before binary distribution.", file=sys.stderr)
+    print("Review codec licensing and relinking requirements before binary distribution.", file=sys.stderr)
 
 
 if __name__ == "__main__":

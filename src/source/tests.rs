@@ -19,6 +19,23 @@ fn synthetic(port: u16) -> Input {
 }
 
 #[test]
+fn recognizes_hvcc_even_when_offset_four_matches_avcc() {
+    let mut config = vec![
+        1, 1, 0x60, 0, 0xff, 0, 0x90, 0, 0, 0, 0, 0, 60, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 15,
+        3,
+    ];
+    for kind in 32..=34 {
+        config.extend([128 | kind, 0, 1, 0, 3, kind << 1, 1, 0x80]);
+    }
+    assert!(is_hevc(&config));
+    for n in 0..config.len() {
+        assert!(!is_hevc(&config[..n]));
+    }
+    config[28] = 0x67;
+    assert!(!is_hevc(&config));
+}
+
+#[test]
 fn accepts_b_frames_but_rejects_jumps_and_repeated_timestamps() {
     let mut watchdog = Watchdog::new();
     assert!(watchdog.observe(0).unwrap());
@@ -141,6 +158,51 @@ async fn offline(rx: &mut mpsc::Receiver<Event>) -> &'static str {
 }
 
 #[tokio::test]
+#[cfg(feature = "hevc")]
+#[ignore = "requires python3 and ffmpeg with libx265"]
+async fn both_clients_produce_identical_hvcc_and_hevc_samples() {
+    let mut fixture = Fixture(
+        Command::new("python3")
+            .args(["tests/rtsp_fixture.py", "--hevc", "--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = line.trim().parse().expect("fixture did not start");
+    let mut expected = Vec::new();
+    for fallback in [false, true] {
+        let input = synthetic(port);
+        let (tx, mut rx) = mpsc::channel(8);
+        let receiver = tokio::spawn(async move {
+            let mut received = false;
+            if fallback {
+                crate::compat::receive(&input, &tx, &mut received).await
+            } else {
+                receive(&input, &tx, &mut received).await
+            }
+        });
+        for i in 0..12 {
+            let f = frame(&mut rx).await;
+            assert!(is_hevc(&f.avcc));
+            assert_eq!(f.key, i % 10 == 0);
+            assert_eq!((f.width, f.height), (320, 240));
+            assert_eq!(f.pts, i as i64 * 9000);
+            if fallback {
+                assert_eq!(expected[i], (f.avcc, f.data));
+            } else {
+                expected.push((f.avcc, f.data));
+            }
+        }
+        receiver.abort();
+        let _ = receiver.await;
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires python3 and ffmpeg with libx264, runs for about 45 seconds"]
 async fn recovers_from_synthetic_rtsp_interruptions() {
     let directory = tempfile::tempdir().unwrap();
@@ -178,6 +240,7 @@ async fn recovers_from_synthetic_rtsp_interruptions() {
     assert_eq!((initial.width, initial.height), (320, 240));
     assert_eq!(initial.avcc[0], 1);
     assert_eq!(initial.avcc[4] & 3, 3);
+    assert!(!is_hevc(&initial.avcc));
     for n in 1..=105 {
         let next = frame(&mut rx).await;
         assert_eq!(next.pts - initial.pts, n * 9000);
@@ -218,15 +281,23 @@ async fn scripted_reply(
     mut rx: mpsc::Receiver<Event>,
 ) -> &'static str {
     let (mut client, _) = listener.accept().await.unwrap();
-    let codec = if expected == "codec_h265" {
-        "H265"
+    let hevc = matches!(expected, "codec_h265" | "hevc_video");
+    // Both sets of parameters come from tests/rtsp_fixture.py.
+    let (codec, params) = if hevc {
+        (
+            "H265",
+            "sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwA8ugJA;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwA8oAoIDxZbpKTC4BAAAAMAEAAAAwCggA==;sprop-pps=RAHAcYES",
+        )
     } else {
-        "H264"
+        (
+            "H264",
+            "packetization-mode=1;sprop-parameter-sets=Z0LAC9oFB+hAAAADAEAAAAUjxQqo,aM4PyA==",
+        )
     };
     let sdp = format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Synthetic\r\nt=0 0\r\n\
         a=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {codec}/90000\r\n\
-        a=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LAC9oFB+hAAAADAEAAAAUjxQqo,aM4PyA==\r\n\
+        a=fmtp:96 {params}\r\n\
         a=control:trackID=0\r\n"
     );
     for phase in ["DESCRIBE", "SETUP", "PLAY"] {
@@ -272,16 +343,24 @@ async fn scripted_reply(
             // seq=7 despite the stale seq=1234 in RTP-Info. Retina
             // only needs the IDR slice header for this transport test.
             let ssrc = if expected == "rtp_ssrc" { 2 } else { 1 };
-            client
-                .write_all(&[
-                    36, 0, 0, 16, 128, 224, 0, 7, 0, 0, 0, 1, 0, 0, 0, ssrc, 0x65, 0x88, 0x84, 0x3a,
-                ])
-                .await
-                .unwrap();
+            let mut packet = vec![36, 0, 0, 16, 128, 224, 0, 7, 0, 0, 0, 1, 0, 0, 0, ssrc];
+            packet.extend(if hevc {
+                [0x28, 1, 0xad, 0xe0]
+            } else {
+                [0x65, 0x88, 0x84, 0x3a]
+            });
+            client.write_all(&packet).await.unwrap();
         }
     }
     match rx.recv().await.unwrap() {
-        Event::Frame(_) => "video",
+        Event::Frame(frame) => {
+            assert_eq!((frame.width, frame.height), (320, 240));
+            if is_hevc(&frame.avcc) {
+                "hevc_video"
+            } else {
+                "video"
+            }
+        }
         Event::Offline(reason) => reason,
     }
 }
@@ -292,7 +371,11 @@ async fn diagnoses_each_response_and_learns_sequence_from_packets() {
     // descriptions are intentionally unrelated to the codes returned.
     for expected in [
         "describe_404",
-        "codec_h265",
+        if cfg!(feature = "hevc") {
+            "hevc_video"
+        } else {
+            "codec_h265"
+        },
         "setup_461",
         "play_455",
         "rtp_ssrc",

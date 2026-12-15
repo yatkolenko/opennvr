@@ -1,10 +1,11 @@
-//! Durable H.264 recording. The archive index may only publish a successful
+//! Durable H.264/H.265 recording. The archive index may only publish a successful
 //! finish or recovery. A dropped or failed writer leaves a recoverable part.
 
 mod mp4;
 mod recovery;
 
 pub use mp4::{Sample, fragment, init};
+pub use recovery::snapshot;
 use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags, RenameFlags};
 use std::{
     fs::File,

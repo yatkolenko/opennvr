@@ -2,6 +2,8 @@
 //! general-purpose MP4 input. Never infer a good frame solely from file size.
 
 use super::{invalid, mp4::*};
+use crate::{motion::Detector, source::Frame};
+use bytes::Bytes;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -157,7 +159,7 @@ fn shorten(header: &mut [u8], prefix: &Prefix) {
     patch(mdat, 0, (prefix.bytes + 8) as u32);
 }
 
-fn read_init(file: &mut File) -> io::Result<u64> {
+fn read_init(file: &mut File) -> io::Result<Vec<u8>> {
     let mut buf = vec![0; FTYP + 8];
     file.read_exact(&mut buf)?;
     let len = FTYP + word(&buf, FTYP);
@@ -167,7 +169,7 @@ fn read_init(file: &mut File) -> io::Result<u64> {
     buf.resize(len, 0);
     file.read_exact(&mut buf[FTYP + 8..])?;
     check_init(&buf)?;
-    Ok(len as u64)
+    Ok(buf)
 }
 
 fn checksum(file: &mut File, mut n: usize, buf: &mut [u8]) -> io::Result<u32> {
@@ -185,7 +187,7 @@ fn checksum(file: &mut File, mut n: usize, buf: &mut [u8]) -> io::Result<u32> {
 /// a temporary disk failure is not evidence that the file should be truncated.
 pub(super) fn scan(file: &mut File, repair: bool) -> io::Result<(u64, u64)> {
     let length = file.metadata()?.len();
-    let mut pos = read_init(file)?;
+    let mut pos = read_init(file)?.len() as u64;
     let mut ticks = 0u64;
     let mut scratch = vec![0; 65536];
     let mut header = Vec::new();
@@ -235,4 +237,148 @@ pub(super) fn scan(file: &mut File, repair: bool) -> io::Result<(u64, u64)> {
         return Err(invalid());
     }
     Ok((ticks, pos))
+}
+
+struct Picture {
+    offset: u64,
+    size: usize,
+    checksum: u32,
+    pts: i64,
+    key: bool,
+}
+
+// Only parse our own sealed, single-track sample description. The 78-byte
+// visual sample entry payload is followed by exactly one configuration box.
+fn description(init: &[u8]) -> io::Result<(Bytes, u16, u16)> {
+    let pos = init
+        .windows(4)
+        .position(|s| s == b"stsd")
+        .ok_or_else(invalid)?
+        + 12;
+    let entry = init
+        .get(pos..)
+        .filter(|e| e.len() >= 94)
+        .ok_or_else(invalid)?;
+    let len = word(entry, 0);
+    if len > entry.len() || len < 101 || word(entry, 86) != len - 86 {
+        return Err(invalid());
+    }
+    let config = &entry[94..len];
+    let dimensions = word(entry, 32);
+    let (w, h) = ((dimensions >> 16) as u16, dimensions as u16);
+    let types = (&entry[4..8], &entry[90..94]);
+    let valid = match types {
+        (b"avc1", b"avcC") => config[0] == 1 && config[4] & 3 == 3,
+        (b"hvc1", b"hvcC") => crate::source::is_hevc(config),
+        _ => false,
+    };
+    if !valid || w == 0 || h == 0 || u32::from(w) * u32::from(h) > 16_777_216 {
+        return Err(invalid());
+    }
+    Ok((Bytes::copy_from_slice(config), w, h))
+}
+
+/// Decode a bounded preview from a finalized recording. Skip groups before
+/// the requested keyframe by walking sealed fragment headers. Check every
+/// compressed sample passed to the decoder against its recorded CRC.
+pub fn snapshot(mut file: File, ms: u64) -> io::Result<(u64, Bytes)> {
+    let target = i64::try_from(ms)
+        .ok()
+        .and_then(|v| v.checked_mul(90))
+        .ok_or_else(invalid)?;
+    let init = read_init(&mut file)?;
+    let (config, width, height) = description(&init)?;
+    let length = file.metadata()?.len();
+    let mut pos = init.len() as u64;
+    let mut ticks = 0u64;
+    let mut pictures = Vec::new();
+    let mut header = Vec::new();
+    let start = std::time::Instant::now();
+    'scan: while pos < length {
+        if length - pos < 8 || start.elapsed().as_secs() >= 5 {
+            return Err(invalid());
+        }
+        file.seek(SeekFrom::Start(pos))?;
+        header.resize(8, 0);
+        file.read_exact(&mut header)?;
+        let n = word(&header, 0);
+        if !(TABLE..=MAX_MOOF).contains(&n) || n as u64 + 8 > length - pos {
+            return Err(invalid());
+        }
+        header.resize(n + 8, 0);
+        file.read_exact(&mut header[8..])?;
+        let batch = Batch::parse(&header, ticks)?;
+        pos += header.len() as u64;
+        if batch.bytes > length - pos {
+            return Err(invalid());
+        }
+        for (row, checksum) in batch.samples() {
+            let key = word(row, 8) == SYNC as usize;
+            let pts = i64::try_from(ticks)
+                .map_err(|_| invalid())?
+                .checked_add(i64::from(word(row, 12) as i32))
+                .ok_or_else(invalid)?;
+            if key && pts <= target {
+                pictures.clear();
+            }
+            if pts > target.saturating_add(180_000) && !pictures.is_empty() {
+                break 'scan;
+            }
+            let size = word(row, 4);
+            if size > 8 * 1024 * 1024 || pictures.len() >= 4096 {
+                return Err(invalid());
+            }
+            pictures.push(Picture {
+                offset: pos,
+                size,
+                checksum,
+                pts,
+                key,
+            });
+            pos += size as u64;
+            ticks = ticks.checked_add(word(row, 0) as u64).ok_or_else(invalid)?;
+        }
+    }
+    let mut detector = Detector::new(&[], 50).ok_or_else(invalid)?;
+    let mut best: Option<(i64, Bytes)> = None;
+    let first = pictures.first().ok_or_else(invalid)?.pts;
+    for picture in pictures.into_iter().take(360) {
+        if start.elapsed().as_secs() >= 5 {
+            break;
+        }
+        file.seek(SeekFrom::Start(picture.offset))?;
+        let mut data = vec![0; picture.size];
+        file.read_exact(&mut data)?;
+        if crc32fast::hash(&data) != picture.checksum {
+            return Err(invalid());
+        }
+        let frame = Frame {
+            data: data.into(),
+            avcc: config.clone(),
+            width,
+            height,
+            pts: picture.pts,
+            key: picture.key,
+        };
+        if let Some((jpeg, _)) = detector.sample(&frame) {
+            let shown = detector.sample_pts().unwrap_or(picture.pts);
+            if best
+                .as_ref()
+                .is_none_or(|(time, _)| time.abs_diff(target) > shown.abs_diff(target))
+            {
+                best = Some((shown, jpeg));
+            }
+            if shown >= target {
+                break;
+            }
+        }
+    }
+    if best.is_none()
+        && let Some((image, _)) = detector.finish_sample()
+    {
+        best = Some((detector.sample_pts().unwrap_or(first), image));
+    }
+    best.filter(|(time, _)| time.abs_diff(target) <= 180_000)
+        .map(|(time, bytes)| (time.max(0) as u64 / 90, bytes))
+        .ok_or_else(invalid)
 }
