@@ -57,7 +57,7 @@ const state = {
 const sections = {live:'Онлайн', archive:'Архив', events:'События', alerts:'Уведомления', system:'Система'};
 const modes = { motion:'По движению', continuous:'Непрерывно', off:'Запись выключена' };
 const statuses = {
-  online:'В сети', connecting:'Подключение', offline:'Нет связи с камерой',
+  paused:'Подключение отключено', online:'В сети', connecting:'Подключение', offline:'Нет связи с камерой',
   auth:'Проверьте доступ к камере', stalled:'Кадр застыл', storage:'Ошибка записи',
 };
 const eventNames = {
@@ -88,6 +88,21 @@ function ordered() {
   return [...state.cameras].sort((a,b) => rank(a) - rank(b));
 }
 function current() { return state.cameras.find(c => c.id === state.camera); }
+function connection(c) {
+  if (!state.user.admin || state.offline || c.paused) return status(c);
+  const reason = c.reason || c.detector_reason;
+  if (!reason) return status(c);
+  const hint = {
+    codec_h265:'Нужен поток H.264', no_video:'Нет видеодорожки', auth:'Отказ в доступе',
+    tcp_refused:'Соединение отклонено', tcp_unreachable:'Камера вне сети',
+    waiting_key:'Ожидание ключевого кадра', missing_parameters:'Нет параметров H.264',
+    describe_timeout:'Нет ответа RTSP', setup_timeout:'Камера не открыла сеанс',
+    rtp_timeout:'Кадры не поступают', rtp_eof:'Камера закрыла соединение',
+    storage:'Проверьте место на диске и квоту', lag:'Анализ не успевает за потоком',
+  }[reason];
+  const detail = hint ? hint + ' (' + reason + ')' : reason;
+  return status(c) + ' · ' + (c.reason ? detail : 'Детектор — ' + detail);
+}
 function status(c) { return state.offline ? 'Сервер недоступен' : statuses[c.status] || 'Нет данных'; }
 
 // Format in the selected time zone. Convert each midnight independently for DST.
@@ -343,13 +358,14 @@ function cameraEditor(camera) {
     username.disabled = password.disabled = e.target.checked;
   });
   const clearSub = check('Отключить второй поток', false, e => { sub.disabled = e.target.checked; });
+  const enabled = check('Подключаться к камере', !c.paused, () => {});
   const mode = select('Режим записи', modes, c.mode || 'motion');
   const pre = numeric(c.pre ?? 5, 0, 60), postroll = numeric(c.post ?? 90, 0, 3600);
   const priority = numeric(c.priority ?? 5, 1, 10), days = numeric(c.days || 0, 0, 3650);
   const zone = zoneEditor({camera, signal, request, el, btn, field, stamp, toast});
   const settings = formWithSubmit(camera ? 'Сохранить' : 'Добавить камеру', async () => {
     const data = {
-      id:c.id, name:name.value.trim(), mode:mode.value, pre:+pre.value, post:+postroll.value,
+      id:c.id, name:name.value.trim(), paused:!enabled.querySelector('input').checked, mode:mode.value, pre:+pre.value, post:+postroll.value,
       priority:+priority.value, days:+days.value, ...zone.read(),
     };
     for (const [field, value] of [['url',url.value.trim()], ['sub_url',sub.value.trim()]]) {
@@ -368,7 +384,7 @@ function cameraEditor(camera) {
     toast(camera ? 'Настройки сохранены' : 'Камера добавлена');
     await refresh();
     render();
-  }, field('Название', name), field('Режим записи', mode),
+  }, field('Название', name), field('Режим записи', mode), enabled,
   el('details', {open:!camera}, el('summary', {}, 'Подключение'),
     el('div', {class:'stack'},
       camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
@@ -439,7 +455,7 @@ function cameraSettings() {
     star.id = 'sort-' + i;
     return el('div', {class:'config-row'}, el('div', {class:'grow'},
       el('strong', {}, c.name), el('small', {}, modes[c.mode]),
-      el('small', {'data-camera':c.id}, status(c))),
+      el('small', {'data-camera':c.id}, connection(c))),
     el('div', {class:'row tight'}, star, up, down,
       state.user.admin && action('edit', 'Настроить ' + c.name, () => cameraEditor(c))));
   });
@@ -511,7 +527,7 @@ function systemView({root, signal}) {
   return {update() {
     for (const row of list.querySelectorAll('[data-camera]')) {
       const c = state.cameras.find(x => x.id === row.dataset.camera);
-      row.textContent = c ? status(c) + (c.last_saved ? ' · Запись ' + stamp(c.last_saved) : '') : 'Нет данных';
+      row.textContent = c ? connection(c) + (c.last_saved ? ' · Запись ' + stamp(c.last_saved) : '') : 'Нет данных';
     }
   }};
 }

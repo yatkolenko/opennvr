@@ -23,6 +23,8 @@ pub struct Status {
     #[serde(flatten)]
     pub config: Camera,
     pub status: &'static str,
+    pub reason: Option<&'static str>,
+    pub detector_reason: Option<&'static str>,
     pub recording: bool,
     pub width: u16,
     pub height: u16,
@@ -89,7 +91,9 @@ impl Service {
         let feed = Feed {
             state: Arc::new(Mutex::new(Status {
                 config: c.clone(),
-                status: "connecting",
+                status: if c.paused { "paused" } else { "connecting" },
+                reason: None,
+                detector_reason: None,
                 recording: false,
                 width: 0,
                 height: 0,
@@ -104,6 +108,10 @@ impl Service {
             .lock()
             .unwrap()
             .insert(c.id.clone(), feed.clone());
+        if c.paused {
+            self.store.online(&c.id, now())?;
+            return Ok(());
+        }
         let (stop, rx) = watch::channel(false);
         let (tx, mut incoming) = mpsc::channel(24);
         let input = Input {
@@ -136,16 +144,24 @@ impl Service {
         }
         tasks.push(tokio::task::spawn_blocking(move || {
             let Some(mut detector) = Detector::new(&config.zones, config.sensitivity) else {
+                detector_feed.state.lock().unwrap().detector_reason = Some("detector_config");
                 return;
             };
             while let Some(event) = frames.blocking_recv() {
                 match event {
-                    Event::Offline(_) => detector.reset(),
+                    Event::Offline(reason) => {
+                        detector_feed.state.lock().unwrap().detector_reason = Some(reason);
+                        detector.reset();
+                    }
                     Event::Frame(frame) => {
                         if let Some((jpeg, moved)) = detector.sample(&frame) {
                             let t = now();
                             *detector_feed.preview.lock().unwrap() = Some((t, jpeg));
-                            detector_feed.state.lock().unwrap().last_detection = Some(t);
+                            {
+                                let mut state = detector_feed.state.lock().unwrap();
+                                state.last_detection = Some(t);
+                                state.detector_reason = None;
+                            }
                             if moved {
                                 motion.send_replace(Some(Instant::now()));
                             }
@@ -378,6 +394,7 @@ impl Recorder {
         self.store.release(&self.config.id);
         self.reset();
         self.gap("storage");
+        self.feed.state.lock().unwrap().reason = Some("storage");
         self.retry = Some(Instant::now() + Duration::from_secs(5));
     }
     fn handle(&mut self, event: Event) -> Result<()> {
@@ -386,8 +403,11 @@ impl Recorder {
             Event::Offline(reason) => {
                 self.close()?;
                 self.reset();
+                self.feed.state.lock().unwrap().reason = Some(reason);
                 self.gap(match reason {
-                    "stalled" | "frozen" => "stalled",
+                    "stalled" | "frozen" | "waiting_key" | "missing_parameters" | "rtp_timeout" => {
+                        "stalled"
+                    }
                     "auth" => "auth",
                     _ => "offline",
                 });
@@ -438,6 +458,7 @@ impl Recorder {
         {
             let mut state = self.feed.state.lock().unwrap();
             state.status = "online";
+            state.reason = None;
             state.last_frame = Some(t);
             state.width = stamp.frame.width;
             state.height = stamp.frame.height;

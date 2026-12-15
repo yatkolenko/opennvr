@@ -58,6 +58,8 @@ pub struct Camera {
     pub id: String,
     pub name: String,
     pub mode: String,
+    #[serde(default)]
+    pub paused: bool,
     pub zones: Vec<Vec<[f64; 2]>>,
     pub sensitivity: u8,
     pub pre: u32,
@@ -506,6 +508,7 @@ mod tests {
             secret: String::new(),
             name: "Synthetic".into(),
             mode: "continuous".into(),
+            paused: false,
             zones: vec![],
             sensitivity: 80,
             pre: 5,

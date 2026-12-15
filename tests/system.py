@@ -131,8 +131,10 @@ def run(root, server, port):
         print(f"crash {i + 1}: {frames} frames recovered, first durable write within {time.monotonic()-restart:.1f}s")
     control("stall")
     wait(lambda: s("cameras")[0]["status"] == "stalled", 20)
+    assert s("cameras")[0]["reason"] == "stalled"
     control("live")
     wait(ready, 60)
+    assert s("cameras")[0]["reason"] is None
     control("down")
     wait(lambda: s("cameras")[0]["status"] == "offline")
     control("live")
@@ -153,6 +155,10 @@ def run(root, server, port):
     video = "video/" + clips[0]["id"]
     assert s(video, code=206, Range="bytes=4-7") == b"ftyp"
     s(video + "/protect", {"protected": True})
+    s("cameras", dict(camera, id=cid, mode="motion", paused=True))
+    assert s("cameras")[0]["status"] == "paused"
+    s(f"cameras/{cid}/snapshot", code=503)
+    assert s(video, code=206, Range="bytes=4-7") == b"ftyp"
     viewer = dict(name="viewer", password=secrets.token_urlsafe(22))
     s("users", dict(viewer, cameras=[]))
     s("logout", {})
@@ -170,6 +176,7 @@ def run(root, server, port):
     for _ in range(2):
         server.start()
         assert len(s("archive" + query)) == len(clips)
+        assert s("cameras")[0]["paused"]
         server.stop()
     files = list(media.glob("*.mp4"))
     assert len(files) == len(clips)

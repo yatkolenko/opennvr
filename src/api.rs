@@ -376,6 +376,8 @@ struct Edit {
     id: Option<String>,
     name: String,
     mode: String,
+    #[serde(default)]
+    paused: bool,
     zones: Vec<Vec<[f64; 2]>>,
     sensitivity: u8,
     pre: u32,
@@ -445,6 +447,7 @@ async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit
         id: cid.clone(),
         name: data.name,
         mode: data.mode,
+        paused: data.paused,
         zones: data.zones,
         sensitivity: data.sensitivity,
         pre: data.pre,
