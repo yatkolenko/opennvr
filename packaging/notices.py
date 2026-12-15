@@ -118,7 +118,7 @@ def generate(zig_lib, hevc_dir=None):
         if "GNU LESSER GENERAL PUBLIC LICENSE" not in license_text:
             raise ValueError("Missing FFmpeg license")
         add("FFmpeg 8.1.4 libavcodec and libavutil (LGPL-2.1-or-later)", [
-            "Copyright (c) the FFmpeg developers. HEVC decoding only.\n"
+            "Copyright (c) the FFmpeg developers. H.264 and HEVC decoding only.\n"
             "Source: https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz\n"
             "Build and relink instructions in packaging/hevc/README.md",
             license_text,

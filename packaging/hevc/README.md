@@ -1,8 +1,9 @@
-# H.265 decoder for OpenNVR
+# H.264 and H.265 decoding in OpenNVR
 
-The `hevc` Cargo feature enables H.265 input and software decoding for
-motion detection and JPEG previews. The default H.264 build uses OpenH264.
-OpenNVR archives the original frames without transcoding.
+By default, OpenNVR accepts H.264 and uses OpenH264 for motion detection
+and JPEG previews. The `hevc` Cargo feature adds H.265 input and uses
+FFmpeg decoders for both formats. OpenNVR archives the original frames
+without transcoding.
 
 The decoder uses one CPU thread per video stream. It must decode
 intermediate frames for prediction. The motion detector compares frames whose
@@ -37,17 +38,20 @@ the script downloads it. In either case, it verifies the SHA-256 checksum
 `8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`.
 See [build.sh](build.sh) for the exact `configure` options.
 
-The build includes static `libavcodec` and `libavutil` libraries with only
-the HEVC decoder enabled. It disables FFmpeg programs, network protocols
-and external encoders. The NAS runs the resulting executable without the
-FFmpeg CLI or Docker.
+The build includes static `libavcodec` and `libavutil` libraries with the
+H.264 and HEVC decoders enabled. It disables FFmpeg programs, network
+protocols and external encoders. The NAS runs the resulting executable
+without the FFmpeg CLI or Docker.
+
+If you previously built the libraries with only the HEVC decoder, rebuild
+them for each target platform. The script updates the configuration.
 
 ## Test locally
 
-The synthetic video test requires `ffprobe` and `ffmpeg` with the `libx265`
-encoder and support for 8-bit and 10-bit video. You only need these tools
-on the development machine. Set the native build directory before running
-the tests.
+The synthetic video test requires `ffprobe` and `ffmpeg` with the `libx264`
+and `libx265` encoders and support for 8-bit and 10-bit video. You only
+need these tools on the development machine. Set the native build
+directory before running the tests.
 
 ```sh
 packaging/hevc/build.sh native "$work"
@@ -57,10 +61,12 @@ cargo test --locked --features hevc -- --include-ignored
 python3 tests/hevc.py
 ```
 
-The test creates an MP4 file in a temporary directory and feeds frames to
-the decoder in decoding order. It checks presentation order, the contents
-of the motion zone, the JPEG start and end markers and the extraction of
-a single keyframe at the end of the recording.
+The unit test creates an MP4 file in a temporary directory and checks
+frame presentation order, motion zones and single-keyframe extraction.
+With a 2592 × 1944 H.264 stream containing just one keyframe, the test
+verifies that the detector keeps producing JPEG previews from intermediate
+frames. After testing, switch back to the Linux libraries before building
+the package. Run `export OPENNVR_HEVC_DIR="$work/linux"`.
 
 ## Licensing and relinking
 
@@ -77,7 +83,7 @@ Supply the binary with the corresponding FFmpeg source archive, including
 all changes, the application’s source or object code, its dependencies
 and instructions to reproduce the build. Recipients must be able to modify
 the program for their own use and reverse engineer it to debug those
-modifications. Review HEVC patent issues separately before distribution.
+modifications. Review codec patent issues separately before distribution.
 
 To replace the library after the initial build, edit the sources in
 `$work/ffmpeg-8.1.4` and rerun `packaging/hevc/build.sh linux "$work"`

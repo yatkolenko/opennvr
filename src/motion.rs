@@ -2,10 +2,14 @@
 use crate::source::Frame;
 use bytes::Bytes;
 use jpeg_encoder::{ColorType, Encoder};
-use openh264::{decoder::Decoder, formats::YUVSource};
+use openh264::formats::YUVSource;
 
 #[cfg(feature = "hevc")]
 mod hevc;
+#[cfg(feature = "hevc")]
+use hevc::Decoder;
+#[cfg(not(feature = "hevc"))]
+use openh264::decoder::Decoder;
 
 const COLS: usize = 160;
 const ROWS: usize = 120;
@@ -63,9 +67,8 @@ fn contains(vertices: &[[f64; 2]], x: f64, y: f64) -> bool {
 
 pub struct Detector {
     decoder: Option<Decoder>,
-    #[cfg(feature = "hevc")]
-    hevc: Option<hevc::Decoder>,
     avcc: Bytes,
+    #[cfg(not(feature = "hevc"))]
     packet: Vec<u8>,
     last_frame: Option<i64>,
     last_sample: Option<i64>,
@@ -90,9 +93,8 @@ impl Detector {
         };
         Some(Self {
             decoder: None,
-            #[cfg(feature = "hevc")]
-            hevc: None,
             avcc: Bytes::new(),
+            #[cfg(not(feature = "hevc"))]
             packet: Vec::new(),
             last_frame: None,
             last_sample: None,
@@ -107,10 +109,6 @@ impl Detector {
     /// keyframe sets a fresh baseline without generating a motion event.
     pub fn reset(&mut self) {
         self.decoder = None;
-        #[cfg(feature = "hevc")]
-        {
-            self.hevc = None;
-        }
         self.avcc = Bytes::new();
         self.last_frame = None;
         self.last_sample = None;
@@ -130,28 +128,35 @@ impl Detector {
             }
             self.last_sample = None;
         }
-        #[cfg(feature = "hevc")]
-        if self.hevc.is_some() || (self.last_frame.is_none() && crate::source::is_hevc(&f.avcc)) {
-            if f.data.is_empty() {
-                self.reset();
-                return None;
-            }
-            if self.hevc.is_none() {
-                self.hevc = Some(hevc::Decoder::new(&f.avcc)?);
-            }
-            self.avcc = f.avcc.clone();
-            self.last_frame = Some(f.pts);
-            return self.sample_hevc(&f.data, f.pts);
+        if f.data.is_empty() {
+            self.reset();
+            return None;
         }
+        #[cfg(not(feature = "hevc"))]
         if annex_b(f, &mut self.packet).is_none() {
             self.reset();
             return None;
         }
         if self.decoder.is_none() {
-            self.decoder = Some(Decoder::new().ok()?);
+            #[cfg(feature = "hevc")]
+            let decoder = Decoder::new(&f.avcc)?;
+            #[cfg(not(feature = "hevc"))]
+            let decoder = Decoder::new().ok()?;
+            self.decoder = Some(decoder);
         }
         self.last_frame = Some(f.pts);
         self.avcc = f.avcc.clone();
+
+        #[cfg(feature = "hevc")]
+        {
+            self.sample_video(&f.data, f.pts)
+        }
+        #[cfg(not(feature = "hevc"))]
+        self.sample_openh264(f.pts)
+    }
+
+    #[cfg(not(feature = "hevc"))]
+    fn sample_openh264(&mut self, pts: i64) -> Option<(Bytes, bool)> {
         let image = match self.decoder.as_mut()?.decode(&self.packet) {
             Ok(image) => image?,
             Err(_) => {
@@ -161,13 +166,13 @@ impl Detector {
         };
         if self
             .last_sample
-            .is_some_and(|last| f.pts.saturating_sub(last) < HALF_SECOND)
+            .is_some_and(|last| pts.saturating_sub(last) < HALF_SECOND)
         {
             return None;
         }
         let jpeg = preview(&image, &mut self.pixels)?;
         luma_grid(&image, &mut self.current);
-        Some(self.compare(jpeg, f.pts))
+        Some(self.compare(jpeg, pts))
     }
 
     /// Display timestamp of the most recently returned preview in 90 kHz ticks.
@@ -175,12 +180,12 @@ impl Detector {
         self.last_sample
     }
 
-    /// Drain the first delayed HEVC picture at the end of a short scrub
+    /// Drain the first delayed picture at the end of a short scrub
     /// request. Only call this after the final packet if sample yielded none.
     pub fn finish_sample(&mut self) -> Option<(Bytes, bool)> {
         #[cfg(feature = "hevc")]
-        if self.hevc.is_some() {
-            let picture = self.sample_hevc(&[], 0);
+        if self.decoder.is_some() {
+            let picture = self.sample_video(&[], 0);
             let pts = self.last_sample;
             self.reset();
             self.last_sample = pts;
@@ -190,8 +195,8 @@ impl Detector {
     }
 
     #[cfg(feature = "hevc")]
-    fn sample_hevc(&mut self, data: &[u8], pts: i64) -> Option<(Bytes, bool)> {
-        let decoder = self.hevc.as_mut()?;
+    fn sample_video(&mut self, data: &[u8], pts: i64) -> Option<(Bytes, bool)> {
+        let decoder = self.decoder.as_mut()?;
         let shown = match decoder.push(data, pts) {
             Ok(pts) => pts?,
             Err(()) => {
@@ -268,6 +273,7 @@ fn preview(image: &impl YUVSource, pixels: &mut Vec<u8>) -> Option<Bytes> {
 
 // Retina supplies MP4 length prefixes. OpenH264 expects Annex B start codes,
 // plus parameter sets on random access pictures.
+#[cfg(any(test, not(feature = "hevc")))]
 fn annex_b(f: &Frame, out: &mut Vec<u8>) -> Option<()> {
     out.clear();
     if f.key {
@@ -301,6 +307,7 @@ fn annex_b(f: &Frame, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
+#[cfg(any(test, not(feature = "hevc")))]
 fn append_nal<'a>(out: &mut Vec<u8>, data: &'a [u8], len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return None;

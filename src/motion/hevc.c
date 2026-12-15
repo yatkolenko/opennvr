@@ -13,16 +13,16 @@ typedef struct {
     AVCodecContext *ctx;
     AVPacket *packet;
     AVFrame *frame;
-} Hevc;
+} Video;
 
 static pthread_once_t log_once = PTHREAD_ONCE_INIT;
 
 static void quiet(void) {
-    // The only libav component in this process is the HEVC decoder.
+    // The only libav component in this process is the video decoder.
     av_log_set_level(AV_LOG_QUIET);
 }
 
-void nvr_hevc_close(Hevc *d) {
+void nvr_video_close(Video *d) {
     if (!d) return;
     av_frame_free(&d->frame);
     av_packet_free(&d->packet);
@@ -30,13 +30,16 @@ void nvr_hevc_close(Hevc *d) {
     av_free(d);
 }
 
-Hevc *nvr_hevc_open(const uint8_t *hvcc, size_t length) {
-    if (length < 23 || length > 1024 * 1024 || hvcc[0] != 1 || (hvcc[21] & 3) != 3)
+// Input packets use four-byte NAL lengths. FFmpeg reads avcC/hvcC directly
+// and keeps its own copy of the active parameter sets.
+Video *nvr_video_open(const uint8_t *config, size_t length, int hevc) {
+    if (length < (hevc ? 23u : 7u) || length > 1024 * 1024 ||
+        config[0] != 1 || (config[hevc ? 21 : 4] & 3) != 3)
         return NULL;
     pthread_once(&log_once, quiet);
-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    const AVCodec *codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     if (!codec) return NULL;
-    Hevc *d = av_mallocz(sizeof(*d));
+    Video *d = av_mallocz(sizeof(*d));
     if (!d) return NULL;
     d->ctx = avcodec_alloc_context3(codec);
     d->packet = av_packet_alloc();
@@ -50,18 +53,18 @@ Hevc *nvr_hevc_open(const uint8_t *hvcc, size_t length) {
     ctx->pkt_timebase = (AVRational){1, 90000};
     ctx->extradata = av_mallocz(length + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!ctx->extradata) goto fail;
-    memcpy(ctx->extradata, hvcc, length);
+    memcpy(ctx->extradata, config, length);
     ctx->extradata_size = (int)length;
     if (avcodec_open2(ctx, codec, NULL) < 0) goto fail;
     return d;
 fail:
-    nvr_hevc_close(d);
+    nvr_video_close(d);
     return NULL;
 }
 
 // One access unit per packet. An empty input is a terminal flush for a short
 // archive preview. Output PTS follows display order, including for B pictures.
-int nvr_hevc_push(Hevc *d, const uint8_t *data, size_t length,
+int nvr_video_push(Video *d, const uint8_t *data, size_t length,
                   int64_t pts, int64_t *shown) {
     av_frame_unref(d->frame);
     if (length > 8 * 1024 * 1024) return -1;
@@ -84,7 +87,7 @@ int nvr_hevc_push(Hevc *d, const uint8_t *data, size_t length,
 
 // Downsample only selected pictures, directly from libav's strided planes.
 // The caller supplies one bounded buffer, reused across samples.
-int nvr_hevc_picture(const Hevc *d, uint8_t *dest, size_t capacity,
+int nvr_video_picture(const Video *d, uint8_t *dest, size_t capacity,
                      unsigned edge, unsigned *width, unsigned *height) {
     const AVFrame *f = d->frame;
     unsigned shift;

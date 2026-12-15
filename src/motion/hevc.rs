@@ -1,20 +1,20 @@
-//! HEVC analysis is independent of the recorded bytes. Frames stay within
+//! H.264 and HEVC analysis is independent of the recorded bytes. Frames stay within
 //! libavcodec until the detector actually requests a downsampled picture.
 use super::MAX_EDGE;
 use openh264::formats::YUVSlices;
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn nvr_hevc_open(hvcc: *const u8, size: usize) -> *mut c_void;
-    fn nvr_hevc_close(decoder: *mut c_void);
-    fn nvr_hevc_push(
+    fn nvr_video_open(config: *const u8, size: usize, hevc: i32) -> *mut c_void;
+    fn nvr_video_close(decoder: *mut c_void);
+    fn nvr_video_push(
         decoder: *mut c_void,
         data: *const u8,
         size: usize,
         pts: i64,
         shown: *mut i64,
     ) -> i32;
-    fn nvr_hevc_picture(
+    fn nvr_video_picture(
         decoder: *const c_void,
         dest: *mut u8,
         capacity: usize,
@@ -31,15 +31,16 @@ pub(super) struct Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        // SAFETY: sole owner of a successful nvr_hevc_open, never cloned.
-        unsafe { nvr_hevc_close(self.handle.as_ptr()) }
+        // SAFETY: sole owner of a successful nvr_video_open, never cloned.
+        unsafe { nvr_video_close(self.handle.as_ptr()) }
     }
 }
 
 impl Decoder {
     pub fn new(config: &[u8]) -> Option<Self> {
+        let hevc = i32::from(crate::source::is_hevc(config));
         // SAFETY: open copies the configuration within this call.
-        let ptr = unsafe { nvr_hevc_open(config.as_ptr(), config.len()) };
+        let ptr = unsafe { nvr_video_open(config.as_ptr(), config.len(), hevc) };
         Some(Self {
             handle: NonNull::new(ptr)?,
             pixels: Vec::new(),
@@ -51,7 +52,7 @@ impl Decoder {
         // SAFETY: unique live context. The shim copies the access unit into
         // padded storage and writes at most one output timestamp.
         let result = unsafe {
-            nvr_hevc_push(
+            nvr_video_push(
                 self.handle.as_ptr(),
                 data.as_ptr(),
                 data.len(),
@@ -72,7 +73,7 @@ impl Decoder {
         // SAFETY: the C side validates dimensions and capacity before writing.
         // No libav pointer escapes. The returned slices borrow our own buffer.
         let result = unsafe {
-            nvr_hevc_picture(
+            nvr_video_picture(
                 self.handle.as_ptr(),
                 self.pixels.as_mut_ptr(),
                 self.pixels.len(),
