@@ -8,6 +8,7 @@ description = "Local RTSP recorder with crash-recoverable fragmented MP4 archive
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
+h264-reader = "0.9"
 hkdf = "0.12"
 jiff = {version = "0.2", features = ["tzdb-bundle-always"]}
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "ecdh", "std"] }

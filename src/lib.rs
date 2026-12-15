@@ -1,4 +1,5 @@
 pub mod api;
+pub mod compat;
 pub mod media;
 pub mod motion;
 pub mod push;
