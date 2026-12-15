@@ -57,6 +57,14 @@ struct Entry {
     name: String,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain this open description until
+        // exec. Release the advisory lock before exposing the file to readers.
+        let _ = self.file.unlock();
+    }
+}
+
 impl Entry {
     fn open(path: &Path, mode: OFlags) -> io::Result<Self> {
         let name = path
