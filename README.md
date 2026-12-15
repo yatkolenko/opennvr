@@ -52,6 +52,7 @@ cargo test --locked --offline -- --include-ignored
 python3 tests/system.py
 python3 tests/isolation.py
 python3 tests/detector_fallback.py
+python3 tests/reserve.py
 python3 tests/panel.py
 python3 packaging/test_package.py -v
 ```
