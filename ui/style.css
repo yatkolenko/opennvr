@@ -251,7 +251,27 @@ dialog { width: min(558px,calc(100vw - 24px)); max-width: none; padding: clamp(1
 dialog::backdrop { background: #02060bc9; backdrop-filter: blur(4px) }
 body:has(dialog[open]) { overflow: hidden }
 dialog > .row { margin-bottom: 16px }
-.zone { background: black; width: 100%; border-radius: 10px; cursor: crosshair }
+.zone { background: black; width: 100%; border-radius: 10px; cursor: crosshair; touch-action: none }
+.zone-dialog { width: min(776px,calc(100vw - 24px)) }
+.zone-dialog form > details > summary { display: none }
+.zone-dialog form > details { padding-top: 12px }
+.zone-options { gap: 12px }
+.zone-options .row { gap: 8px }
+.zone-options .pair { margin: 12px 0 }
+.zone-options small:empty,.zone-options .row:first-child:has(select[hidden]):has(button[hidden]) { display: none }
+.player-info .grow { min-width: min(220px,100%) }
+.player-info .frame-info { margin-top: 4px }
+.zone-link,.camera-tools button { font-size: 14px; padding: 8px 10px; gap: 6px }
+.camera-settings { border-bottom: 1px solid var(--edge); padding-bottom: 14px }
+.camera-settings:last-child { padding-bottom: 0; border: 0 }
+.camera-settings .config-row { border: none; padding-bottom: 8px }
+.camera-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px }
+.camera-tools small { color: var(--ink); font-variant-numeric: tabular-nums }
+.camera-tools .row { gap: 8px }
+.quota-settings { display: grid; gap: 10px }
+.storage-note { margin-bottom: 16px }
+.total-storage { gap: 12px }
+.total-storage progress { display: block }
 @media (max-width: 1200px) {
   :root { --nav: 172px; --pad: 20px }
   aside { padding-right: 8px; padding-left: calc(8px + env(safe-area-inset-left)) }
@@ -268,6 +288,8 @@ dialog > .row { margin-bottom: 16px }
 }
 @media (max-width: 980px) {
   .columns { grid-template-columns: minmax(0,1fr) }
+  .system-grid > :last-child { display: contents }
+  .system-grid .total-storage { order: -1 }
   header { grid-template-columns: 1fr 240px; padding-top: 16px }
   header h1 { grid-column: 1/-1 }
   .grid { grid-template-columns: repeat(2,minmax(0,1fr)) }
@@ -333,6 +355,9 @@ dialog > .row { margin-bottom: 16px }
   .pair { gap: 10px }
   .legend { gap: 8px }
   .archive-time { font-size: 14px }
+  .camera-tools button,.zone-options button { font-size: 13px; padding: 8px }
+  .camera-tools .glyph { width: 18px }
+  .zone-link { margin-top: 6px }
 }
 @media (max-width: 346px) {
   :root { --pad: 10px }

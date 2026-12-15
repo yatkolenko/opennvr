@@ -160,7 +160,10 @@ function focusPlayer(ctx, cam, step) {
     el('div', {class:'row tight'}, minus, scale, plus, full),
     archive);
   const player = el('section', {class:'player'}, stream,
-    el('div', {class:'player-info'}, el('h2', {}, cam.name), details), controls);
+    el('div', {class:'player-info'},
+      el('div', {class:'grow'}, el('h2', {}, cam.name), details),
+      state.user.admin && btn('Зоны движения', () => ctx.cameraEditor(cam, 'zones'), 'zone', 'zone-link')),
+    controls);
   let caption = 'Подключение…';
   function update() {
     const c = ctx.current();
@@ -357,34 +360,104 @@ function covered(x, y, points) {
   return inside;
 }
 
-export function zoneEditor({camera, signal, request, el, btn, field, stamp}) {
+export function zoneEditor({camera, signal, request, el, btn, field, stamp, select}) {
   const zones = structuredClone(camera?.zones || []);
-  const points = [];
+  const draft = [];
   const sensitivity = el('input', {type:'range', min:1, max:100, value:camera?.sensitivity ?? 50});
   const value = el('output', {}, sensitivity.value);
   const title = el('span', {}, 'Чувствительность · ', value);
   const node = el('details', {}, el('summary', {}, 'Зоны движения'));
-  const read = () => {
-    if (zones.length > 16 || zones.some(z => z.length > 128))
-      throw new Error('Допустимо 16 зон и не более 128 вершин в каждой.');
-    if (points.length) throw new Error('Завершите или отмените новую зону.');
+  // Like the detector, require at least one sample centre inside the polygon.
+  function includesSample(points) {
+    for (let y=0; y<120; y++) {
+      for (let x=0; x<160; x++) if (covered((x+0.5)/160, (y+0.5)/120, points)) return true;
+    }
+    return false;
+  }
+  function read() {
+    if (draft.length) throw new Error('Завершите или отмените новую зону.');
+    const invalid = zones.findIndex(z => !includesSample(z));
+    if (invalid >= 0) throw new Error('Зона ' + (invalid+1) + ' слишком узкая. Раздвиньте вершины.');
     return {zones, sensitivity:+sensitivity.value};
-  };
+  }
   if (!camera) {
     sensitivity.oninput = () => { value.textContent = sensitivity.value; };
-    node.append(field(title,sensitivity), el('p',{},'Сохраните камеру. Когда появится изображение, откройте настройки и нарисуйте зоны.'));
+    node.append(field(title,sensitivity), el('p',{},'Сохраните камеру. Когда появится изображение, откройте «Зоны движения» у этой камеры.'));
     return {node, read};
   }
   const canvas = el('canvas', {class:'zone', width:640, height:360, tabindex:'0',
-    'aria-label':'Стрелками перемещайте точку по кадру. Enter добавляет вершину.'});
+    'aria-label':'Контур зоны. Стрелки перемещают точку, клавиша ввода добавляет или выбирает следующую вершину.'});
   const g = canvas.getContext('2d');
   const message = el('small', {role:'status'});
   const preview = el('small', {role:'status'});
+  const hint = el('small', {});
+  const error = el('small', {class:'error', role:'alert'});
   const cursor = [0.5, 0.5];
-  let bitmap, previous, timer, testing = false, loading = false;
-  const finish = btn('Завершить зону', () => { zones.push(points.splice(0)); draw(); }, 'check');
-  const undo = btn('Отменить точку', () => { points.pop(); draw(); });
-  const remove = btn('Удалить последнюю зону', () => { zones.pop(); draw(); });
+  let bitmap, previous, timer, testing = false, loading = false, attempts = 0;
+  let zone = zones.length ? 0 : -1, vertex = 0, drag;
+  const active = () => zones[zone];
+  const undoStack = [];
+  function remember() {
+    if (undoStack.length >= 24) undoStack.shift();
+    undoStack.push(structuredClone({zones, draft, zone, vertex}));
+  }
+  const picker = select('Зона движения', {}, '', e => {
+    zone = Number(e.target.value);
+    vertex = 0;
+    draw();
+  });
+  const pointPicker = select('Вершина', {}, '', e => {
+    vertex = Number(e.target.value);
+    paint();
+  });
+  const add = btn('Новая зона', () => { zone = -1; draw(); }, 'add');
+  const finish = btn('Завершить зону', () => {
+    if (!includesSample(draft)) {
+      error.textContent = 'Зона слишком узкая. Раздвиньте вершины.';
+      return;
+    }
+    remember();
+    zones.push(draft.splice(0));
+    zone = zones.length - 1;
+    vertex = 0;
+    draw();
+  }, 'check');
+  const cancel = btn('Отменить зону', () => {
+    remember();
+    draft.length = 0;
+    zone = zones.length - 1;
+    vertex = 0;
+    draw();
+  });
+  const undo = btn('Отменить шаг', () => {
+    const saved = undoStack.pop();
+    if (!saved) return;
+    zones.splice(0,zones.length,...saved.zones);
+    draft.splice(0,draft.length,...saved.draft);
+    zone = saved.zone;
+    vertex = saved.vertex;
+    draw();
+  });
+  const remove = btn('Удалить зону', () => {
+    remember();
+    zones.splice(zone,1);
+    zone = Math.min(zone, zones.length-1);
+    vertex = 0;
+    draw();
+  });
+  const insertVertex = btn('Добавить вершину', () => {
+    remember();
+    const shape = active();
+    const [x,y] = shape[vertex], [a,b] = shape[(vertex+1)%shape.length];
+    shape.splice(++vertex,0,[(x+a)/2,(y+b)/2]);
+    draw();
+  });
+  const dropVertex = btn('Удалить вершину', () => {
+    remember();
+    active().splice(vertex,1);
+    vertex = Math.min(vertex, active().length-1);
+    draw();
+  });
   const test = btn('Проверить движение', () => {
     testing = !testing;
     test.textContent = testing ? 'Остановить' : 'Проверить движение';
@@ -392,55 +465,143 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp}) {
     else { preview.textContent = ''; previous = null; clearTimeout(timer); }
   });
   const counter = el('small', {});
+  const x = el('input', {type:'number', min:0, max:100, step:'any'});
+  const y = el('input', {type:'number', min:0, max:100, step:'any'});
+  const precise = el('details', {}, el('summary', {}, 'Точная настройка вершин'),
+    pointPicker, el('div', {class:'pair'}, field('Слева, %', x), field('Сверху, %', y)),
+    el('div', {class:'row wrap'}, insertVertex, dropVertex));
+  [x,y].forEach((input,i) => {
+    input.onchange = () => {
+      if (!input.value || !input.validity.valid) { paint(); return; }
+      remember();
+      active()[vertex][i] = Number(input.value)/100;
+      draw();
+    };
+  });
+  function options(menu, items, prefix) {
+    menu.replaceChildren(...items.map((_,i) => el('option', {value:i}, prefix + (i+1))));
+  }
   function draw() {
     previous = null;
+    preview.textContent = error.textContent = '';
+    if (testing && draft.length) test.click();
+    options(picker,zones,'Зона ');
+    if (zone < 0) picker.append(el('option', {value:-1}, 'Новая зона'));
+    picker.value = zone;
+    picker.disabled = !!draft.length;
+    picker.hidden = !zones.length;
+    add.disabled = zones.length >= 16;
+    add.hidden = remove.hidden = precise.hidden = !active();
+    finish.hidden = cancel.hidden = !!active();
+    finish.disabled = draft.length < 3;
+    cancel.disabled = !draft.length && !zones.length;
+    undo.disabled = !undoStack.length;
+    if (active()) {
+      options(pointPicker,active(),'Вершина ');
+      insertVertex.disabled = active().length >= 128;
+      dropVertex.disabled = active().length <= 3;
+    }
+    counter.textContent = draft.length ? 'Вершин · ' + draft.length :
+      zones.length ? 'Зон в кадре · ' + zones.length : 'Движение во всём кадре';
+    hint.textContent = active() ? 'Перетаскивайте вершины выбранной зоны. Можно задать их положение в процентах ниже.' :
+      'Отметьте на снимке не менее трёх точек и нажмите «Завершить зону». Без зон детектор проверяет весь кадр.';
     paint();
   }
   function paint() {
     const {width:w, height:h} = canvas;
+    g.clearRect(0,0,w,h);
     if (bitmap) g.drawImage(bitmap, 0, 0, w, h);
-    finish.disabled = points.length < 3;
-    undo.disabled = points.length === 0;
-    remove.disabled = zones.length === 0;
-    test.disabled = !bitmap;
-    counter.textContent = zones.length ? 'Зон в кадре · ' + zones.length : 'Движение во всём кадре';
-    for (const shape of [...zones, points]) {
-      if (!shape.length) continue;
-      g.beginPath();
-      for (const [x,y] of shape) g.lineTo(x*w, y*h);
-      if (shape !== points) g.closePath();
-      g.lineWidth = 3;
-      g.strokeStyle = shape === points ? '#ffca76' : '#52e5c4';
-      g.stroke();
-      g.fillStyle = '#52e5c433';
-      g.fill();
-      g.fillStyle = '#ffca76';
-      if (shape === points) {
-        for (const [x,y] of shape) g.fillRect(x*w-4, y*h-4, 8, 8);
+    test.disabled = !bitmap || !!draft.length;
+    if (active()) {
+      pointPicker.value = vertex;
+      for (const [i,input] of [x,y].entries()) {
+        if (document.activeElement !== input) input.value = Math.round(active()[vertex][i]*10000)/100;
       }
     }
-    if (document.activeElement === canvas) {
+    for (const shape of [...zones, draft]) {
+      if (!shape.length) continue;
+      const selected = shape === active() || shape === draft;
+      g.beginPath();
+      for (const [px,py] of shape) g.lineTo(px*w, py*h);
+      if (shape !== draft) g.closePath();
+      g.lineWidth = 3;
+      g.strokeStyle = selected ? '#ffca76' : '#52e5c4';
+      g.stroke();
+      g.fillStyle = selected ? '#ffca7633' : '#52e5c433';
+      g.fill('evenodd');
+      if (!selected) continue;
+      shape.forEach(([px,py],i) => {
+        g.beginPath();
+        g.arc(px*w, py*h, shape === active() && vertex === i ? 10 : 7, 0, Math.PI*2);
+        g.fillStyle = shape === active() && vertex === i ? '#ffffff' : '#ffca76';
+        g.fill();
+        g.lineWidth = 2;
+        g.strokeStyle = '#12202a';
+        g.stroke();
+      });
+    }
+    if (document.activeElement === canvas && !active()) {
       g.strokeStyle = 'white';
       g.lineWidth = 2;
       g.strokeRect(cursor[0]*w-7,cursor[1]*h-7,14,14);
     }
   }
-  canvas.onclick = e => {
-    if (!bitmap) return;
-    cursor[0] = e.offsetX / canvas.clientWidth;
-    cursor[1] = e.offsetY / canvas.clientHeight;
-    points.push([...cursor]);
+  const clamp = n => Math.min(1,Math.max(0,n));
+  function point(e) {
+    const rect = canvas.getBoundingClientRect();
+    return [clamp((e.clientX-rect.left)/rect.width),clamp((e.clientY-rect.top)/rect.height)];
+  }
+  function addPoint(p) {
+    if (draft.length === 128) { error.textContent = 'В одной зоне может быть до 128 вершин.'; return; }
+    remember();
+    draft.push(p);
     draw();
+  }
+  canvas.onpointerdown = e => {
+    if (!bitmap || !e.isPrimary || e.button !== 0) return;
+    const [px,py] = point(e);
+    cursor.splice(0,2,px,py);
+    const shape = active() || draft;
+    let distance = e.pointerType === 'touch' ? 22 : 14, index = -1;
+    shape.forEach(([a,b],i) => {
+      const d = Math.hypot((px-a)*canvas.clientWidth, (py-b)*canvas.clientHeight);
+      if (d < distance) { distance = d; index = i; }
+    });
+    if (index >= 0) {
+      if (active()) vertex = index;
+      drag = {id:e.pointerId, index, shape, moved:false};
+      canvas.setPointerCapture(e.pointerId);
+      paint();
+    } else if (!active()) addPoint([px,py]);
+    else {
+      const hit = zones.findIndex(z => covered(px,py,z));
+      if (hit !== -1 && hit !== zone) { zone = hit; vertex = 0; draw(); }
+    }
   };
+  canvas.onpointermove = e => {
+    if (drag?.id !== e.pointerId) return;
+    if (!drag.moved) { remember(); drag.moved = true; }
+    drag.shape[drag.index] = point(e);
+    previous = null;
+    preview.textContent = '';
+    paint();
+  };
+  canvas.onlostpointercapture = () => { if (drag?.moved) draw(); drag = null; };
   canvas.onfocus = canvas.onblur = paint;
   canvas.onkeydown = e => {
     if (!bitmap || !['Enter','ArrowLeft','ArrowUp','ArrowDown','ArrowRight'].includes(e.key)) return;
     e.preventDefault();
-    if (e.key === 'Enter') { points.push([...cursor]); draw(); return; }
+    if (e.key === 'Enter') {
+      if (!active()) addPoint([...cursor]);
+      else { vertex = (vertex+1)%active().length; paint(); }
+      return;
+    }
     const idx = ['ArrowLeft','ArrowRight'].includes(e.key) ? 0 : 1;
     const sign = ['ArrowUp','ArrowLeft'].includes(e.key) ? -1 : 1;
-    cursor[idx] = Math.min(1, Math.max(0, cursor[idx] + sign * (e.shiftKey ? 0.05 : 0.01)));
-    paint();
+    if (active() && !e.repeat) remember();
+    const p = active() ? active()[vertex] : cursor;
+    p[idx] = clamp(p[idx] + sign * (e.shiftKey ? 0.05 : 0.01));
+    draw();
   };
   sensitivity.oninput = () => { value.textContent = sensitivity.value; draw(); };
 
@@ -480,16 +641,23 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp}) {
       paint();
       message.textContent = 'Кадр ' + stamp(shot.time || Date.now());
       if (testing) compare();
-    } catch { message.textContent = 'Не удалось получить свежий кадр'; }
-    finally {
+    } catch {
+      message.textContent = camera.paused ? 'Камера отключена' :
+        bitmap ? 'Не удалось обновить кадр' : 'Ждём кадр от камеры…';
+    } finally {
       loading = false;
-      if (testing && !signal.aborted) timer = setTimeout(load,500);
+      if (node.open && !document.hidden && !signal.aborted) {
+        if (testing) timer = setTimeout(load,500);
+        else if (!bitmap && !camera.paused) timer = setTimeout(load, ++attempts < 4 ? 1000 : 5000);
+      }
     }
   }
-  node.append(el('div', {class:'stack'}, field(title,sensitivity),
-    el('p',{},'Отметьте на снимке не менее трёх вершин. Без зон детектор проверяет весь кадр.'),
-    canvas, el('div', {class:'row wrap between'}, counter, message),
-    el('div', {class:'row wrap'}, finish, undo, remove),
+  node.append(el('div', {class:'stack zone-options'},
+    el('div', {class:'row wrap between'}, picker, add),
+    hint, canvas,
+    el('div', {class:'row wrap between'}, counter, message), error,
+    el('div', {class:'row wrap'}, finish, undo, cancel, remove), precise,
+    field(title,sensitivity),
     el('div', {class:'row wrap'}, btn('Обновить кадр', load, 'refresh'), test),
     preview, el('small',{},'Проверка по снимкам приблизительная. Она не включает запись.')));
   node.ontoggle = () => { if (node.open) load(); else clearTimeout(timer); };

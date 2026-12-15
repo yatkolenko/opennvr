@@ -358,9 +358,21 @@ function modal(title) {
 function numeric(value, min, max) {
   return input('number', {value, min, max, required:true});
 }
-function cameraEditor(camera) {
-  const c = camera || {};
-  const {box, close, signal} = modal(camera ? 'Настройки камеры' : 'Новая камера');
+function sizeMB(n) {
+  if (!Number.isFinite(n)) return '—';
+  if (n > 0 && n < 0.01) return 'меньше 0,01 МБ';
+  return n.toLocaleString('ru-RU', {maximumFractionDigits:2}) + ' МБ';
+}
+function cameraById(id) { return state.cameras.find(x => x.id === id); }
+function cameraUsage(c) {
+  return 'Занято ' + sizeMB(c.used_mb) + (c.quota_mb ? ' из ' + sizeMB(c.quota_mb) : ' · общий лимит');
+}
+function cameraEditor(camera, section) {
+  const c = camera ? cameraById(camera.id) : {};
+  if (!c) return;
+  const title = section === 'zones' ? 'Зоны движения' : section === 'quota' ? 'Квота камеры' :
+    camera ? 'Настройки камеры' : 'Новая камера';
+  const {box, close, signal} = modal(title);
   const name = input('text', {value:c.name, required:true, maxlength:64, autocomplete:'off'});
   const connection = {type:'url', autocomplete:'off', placeholder:'rtsp://camera.invalid/stream'};
   const url = el('input', {...connection, required:!camera});
@@ -375,12 +387,53 @@ function cameraEditor(camera) {
   const mode = select('Режим записи', modes, c.mode || 'motion');
   const pre = numeric(c.pre ?? 5, 0, 60), postroll = numeric(c.post ?? 90, 0, 3600);
   const priority = numeric(c.priority ?? 5, 1, 10), days = numeric(c.days || 0, 0, 3650);
-  const zone = zoneEditor({camera, signal, request, el, btn, field, stamp, toast});
+  const quota = numeric(c.quota_mb ?? 0, 0, 1e9);
+  quota.name = 'quota_mb';
+  const zone = zoneEditor({camera:c.id && section !== 'quota' ? c : null, signal, request, el, btn, field, stamp, select});
+  const warning = el('small', {class:'warning', role:'status'});
+  const usage = el('small', {}, camera && 'Уже занято ' + sizeMB(c.used_mb));
+  const quotaSection = el('div', {class:'quota-settings'},
+    field('Квота камеры, МБ', quota, '0 — действует только общий лимит архива.'), usage, warning,
+    el('small', {}, 'Квота ограничивает размер записей камеры и не резервирует место. Защищённые ролики занимают место и не удаляются автоматически. Если они исчерпают квоту, запись камеры приостановится.'));
+  let system;
+  function showQuota() {
+    const value = Number(quota.value);
+    const exceeds = value > 0 && value < c.used_mb;
+    warning.textContent = exceeds ? 'Новая квота меньше текущего объёма. Старые незащищённые записи могут быть удалены.' :
+      system && value > system.quota_mb ? 'Общий лимит архива меньше выбранной квоты.' : '';
+  }
+  quota.oninput = showQuota;
+  if (section !== 'zones') request('system', {signal}).then(s => {
+    system = s;
+    usage.textContent = [camera && 'Уже занято ' + sizeMB(c.used_mb),
+      'Общий лимит ' + sizeMB(s.quota_mb)].filter(Boolean).join(' · ');
+    showQuota();
+  }).catch(() => { /* Keep the editable per-camera limit available. */ });
+  const content = section ? [el('strong',{},c.name), section === 'quota' ? quotaSection : zone.node] : [
+    field('Название', name), field('Режим записи', mode), enabled,
+    el('details', {open:!camera}, el('summary', {}, 'Подключение'),
+      el('div', {class:'stack'},
+        camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
+        field('Основной поток RTSP', url, 'Укажите данные для входа отдельно от адреса.'),
+        field('Второй поток для анализа', sub, 'Необязательно'), camera && clearSub,
+        el('div', {class:'pair'}, field('Пользователь', username), field('Пароль', password)), camera && clearLogin)),
+    zone.node,
+    el('details', {}, el('summary', {}, 'Запись и хранение'),
+      el('div', {class:'stack'}, quotaSection,
+        el('div', {class:'pair'}, field('До движения, с', pre), field('После движения, с', postroll)),
+        el('div', {class:'pair'}, field('Приоритет', priority, '1 — удалять первым, 10 — последним'), field('Срок, дней', days, '0 — без ограничения по возрасту')))),
+  ];
   const settings = formWithSubmit(camera ? 'Сохранить' : 'Добавить камеру', async () => {
+    const latest = cameraById(c.id) || c;
     const data = {
       id:c.id, name:name.value.trim(), paused:!enabled.querySelector('input').checked, mode:mode.value, pre:+pre.value, post:+postroll.value,
-      priority:+priority.value, days:+days.value, ...zone.read(),
+      priority:+priority.value, days:+days.value, quota_mb:+quota.value, ...zone.read(),
     };
+    if (section) {
+      // Keep other settings intact if another administrator just updated them.
+      const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity'];
+      for (const key of Object.keys(data)) if (!edited.includes(key)) data[key] = latest[key];
+    }
     for (const [field, value] of [['url',url.value.trim()], ['sub_url',sub.value.trim()]]) {
       if (!value) continue;
       const parsed = new URL(value);
@@ -392,25 +445,23 @@ function cameraEditor(camera) {
     if (password.value) data.password = password.value;
     if (sub.disabled) data.sub_url = '';
     if (username.disabled) data.username = data.password = '';
+    if (data.quota_mb > 0 && data.quota_mb !== latest.quota_mb && data.quota_mb < latest.used_mb &&
+        !confirm('Чтобы освободить место, служба может удалить старые незащищённые записи этой камеры. Сохранить квоту?')) return;
     await post('cameras', data);
+    // A poll that started before the POST can still carry the old quota.
+    if (inFlight) await inFlight;
+    await refresh();
+    if (signal.aborted) return;
     close();
     toast(camera ? 'Настройки сохранены' : 'Камера добавлена');
-    await refresh();
     render();
-  }, field('Название', name), field('Режим записи', mode), enabled,
-  el('details', {open:!camera}, el('summary', {}, 'Подключение'),
-    el('div', {class:'stack'},
-      camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
-      field('Основной поток RTSP', url, 'Укажите данные для входа отдельно от адреса.'),
-      field('Второй поток для анализа', sub, 'Необязательно'), camera && clearSub,
-      el('div', {class:'pair'}, field('Пользователь', username), field('Пароль', password)), camera && clearLogin)),
-  zone.node,
-  el('details', {}, el('summary', {}, 'Запись и хранение'),
-    el('div', {class:'stack'},
-      el('div', {class:'pair'}, field('До движения, с', pre), field('После движения, с', postroll)),
-      el('div', {class:'pair'}, field('Приоритет', priority, '1 — удалять первым, 10 — последним'), field('Срок, дней', days, '0 — без ограничения по возрасту')))));
+  }, ...content);
   box.append(settings);
-  name.focus();
+  if (section === 'zones') {
+    box.classList.add('zone-dialog');
+    zone.node.open = true;
+  } else if (section === 'quota') quota.focus();
+  else name.focus();
 }
 function userEditor(user) {
   const {box, close} = modal(user ? 'Доступ к камерам' : 'Новый пользователь');
@@ -466,11 +517,17 @@ function cameraSettings() {
     });
     star.setAttribute('aria-pressed', String(favorite));
     star.id = 'sort-' + i;
-    return el('div', {class:'config-row'}, el('div', {class:'grow'},
+    const info = el('div', {class:'config-row'}, el('div', {class:'grow'},
       el('strong', {}, c.name), el('small', {}, modes[c.mode]),
       el('small', {'data-camera':c.id}, connection(c))),
-    el('div', {class:'row tight'}, star, up, down,
-      state.user.admin && action('edit', 'Настроить ' + c.name, () => cameraEditor(c))));
+      el('div', {class:'row tight'}, star, up, down,
+        state.user.admin && action('edit', 'Настроить ' + c.name, () => cameraEditor(c))));
+    const tools = state.user.admin && el('div', {class:'camera-tools'},
+      el('small', {'data-usage':c.id}, cameraUsage(c)),
+      el('div', {class:'row wrap'},
+        btn('Зоны движения', () => cameraEditor(c, 'zones'), 'zone'),
+        btn('Квота', () => cameraEditor(c, 'quota'), 'archive')));
+    return el('div', {class:'camera-settings'}, info, tools);
   });
   return el('section', {class:'card'}, el('div', {class:'row wrap between'},
     el('h2', {}, 'Камеры'), state.user.admin && btn('Добавить', () => cameraEditor(), 'add', 'primary')),
@@ -478,20 +535,36 @@ function cameraSettings() {
 }
 function storageSettings(system) {
   const quota = numeric(system.quota_mb, 1, 1e9), reserve = numeric(system.reserve_mb, 0, 1e9);
-  const f = n => Number(n).toLocaleString('ru-RU') + ' МБ';
   const form = formWithSubmit('Сохранить', async () => {
     if ((+quota.value < system.used_mb || +reserve.value > system.free_mb) && !confirm('Изменение лимитов может привести к удалению старых записей. Продолжить?')) return;
     await post('system', {quota_mb:+quota.value, reserve_mb:+reserve.value});
     toast('Параметры хранения сохранены');
     render();
-  }, el('div', {class:'pair'}, field('Квота, МБ', quota), field('Резерв, МБ', reserve)));
-  return el('section', {class:'card stack'}, el('h2', {}, 'Архив'),
-    !system.ready && el('p', {class:'error'}, 'Хранилище недоступно'),
-    el('progress', {value:system.used_mb, max:system.quota_mb, 'aria-label':'Использовано'}),
-    el('p', {}, 'Занято ' + f(system.used_mb) + ' из ' + f(system.quota_mb) + '. На диске свободно ' + f(system.free_mb) + '.'),
-    form, el('small', {}, 'OpenNVR ' + system.version + (system.hevc ? ' · H.264, H.265' : ' · H.264') +
-      ' · Время работы ' + Math.floor(system.uptime/3600) + ' ч ' + Math.floor(system.uptime/60)%60 + ' мин' +
-      (system.resident_kib ? ' · Память службы ' + Math.ceil(system.resident_kib/1024) + ' МиБ' : '')));
+  }, el('div', {class:'pair'}, field('Общая квота, МБ', quota), field('Резерв, МБ', reserve)));
+  const meter = el('progress', {'aria-label':'Использовано'});
+  const info = el('p', {});
+  const error = el('p', {class:'error'});
+  const details = el('small', {});
+  const node = el('section', {class:'card stack total-storage'}, el('h2', {}, 'Общий архив'),
+    error, meter, info,
+    el('details', {}, el('summary', {}, 'Общий лимит и резерв'),
+      el('small', {class:'storage-note'}, 'Общий лимит действует на все камеры вместе. Резерв оставляет свободное место на диске. Защищённые ролики учитываются в лимите. 1 МБ = 1 000 000 байт.'), form),
+    details);
+  function update(s) {
+    // Don't reset an administrator's in-progress edits on the next poll.
+    if (+quota.value === system.quota_mb) quota.value = s.quota_mb;
+    if (+reserve.value === system.reserve_mb) reserve.value = s.reserve_mb;
+    system = s;
+    error.textContent = s.ready ? '' : 'Хранилище недоступно';
+    meter.max = s.quota_mb;
+    meter.value = s.used_mb;
+    info.textContent = 'Занято ' + sizeMB(s.used_mb) + ' из ' + sizeMB(s.quota_mb) + '. На диске свободно ' + sizeMB(s.free_mb) + '.';
+    details.textContent = 'OpenNVR ' + s.version + (s.hevc ? ' · H.264, H.265' : ' · H.264') +
+      ' · Время работы ' + Math.floor(s.uptime/3600) + ' ч ' + Math.floor(s.uptime/60)%60 + ' мин' +
+      (s.resident_kib ? ' · Память службы ' + Math.ceil(s.resident_kib/1024) + ' МиБ' : '');
+  }
+  update(system);
+  return {node, update, failed() { error.textContent = 'Не удалось обновить сведения об архиве'; }};
 }
 let installPrompt;
 window.addEventListener('beforeinstallprompt', event => {
@@ -524,12 +597,28 @@ function systemView({root, signal}) {
   const list = cameraSettings();
   const left = el('div', {class:'stack'}, list);
   const right = el('div', {class:'stack'}, profile);
-  root.append(el('div', {class:'columns'}, left, right));
+  root.append(el('div', {class:'columns system-grid'}, left, right));
   function retry(target) {
     if (!signal.aborted) target.append(btn('Повторить загрузку', render, 'refresh'));
   }
+  let storage, pending = false;
+  async function loadStorage() {
+    if (pending || state.offline) return;
+    pending = true;
+    try {
+      const s = await request('system', {signal});
+      if (storage) storage.update(s);
+      else {
+        storage = storageSettings(s);
+        right.prepend(storage.node);
+      }
+    } catch {
+      if (storage) storage.failed();
+      else retry(right);
+    } finally { pending = false; }
+  }
   if (state.user.admin) {
-    request('system', {signal}).then(s => right.prepend(storageSettings(s))).catch(() => retry(right));
+    loadStorage();
     request('users', {signal}).then(users => {
       const rows = users.map(u => el('div', {class:'config-row'},
         el('div', {}, el('strong', {}, u.name), el('small', {}, u.admin ? 'Владелец' : 'Камер доступно ' + u.cameras.length)),
@@ -540,8 +629,13 @@ function systemView({root, signal}) {
     }).catch(() => retry(left));
   }
   return {update() {
+    if (storage) loadStorage();
+    for (const row of list.querySelectorAll('[data-usage]')) {
+      const c = cameraById(row.dataset.usage);
+      row.textContent = c ? cameraUsage(c) : 'Нет данных';
+    }
     for (const row of list.querySelectorAll('[data-camera]')) {
-      const c = state.cameras.find(x => x.id === row.dataset.camera);
+      const c = cameraById(row.dataset.camera);
       row.textContent = c ? connection(c) + (c.last_saved ? ' · Запись ' + stamp(c.last_saved) : '') : 'Нет данных';
     }
   }};

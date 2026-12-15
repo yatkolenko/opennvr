@@ -81,13 +81,33 @@ def exercise(page, root, port, source):
     wait('document.querySelector("video").playbackRate === 10')
     page.click('button:has-text("Защитить")')
     page.wait_for_selector('button:has-text("Снять защиту")')
+    protected = page.locator("a[download]").get_attribute("href")
     page.select_option('select[aria-label="Масштаб шкалы"]', "detail")
     layout(390, 844)
     layout(1360, 820)
+
+    def camera():
+        result = page.request.get(f"http://127.0.0.1:{port}/api/cameras")
+        assert result.ok
+        return result.json()[0]
+
     page.click("#tab-system")
+    page.wait_for_selector(".total-storage progress")
+    assert camera()["quota_mb"] == 0
+    assert camera()["used_mb"] > 0
+    page.wait_for_selector('[data-usage]:has-text("общий лимит")')
+    layout(320, 640)
+    page.click('.camera-tools button:has-text("Квота")')
+    quota = page.locator('dialog input[name="quota_mb"]')
+    assert quota.input_value() == "0"
+    quota.fill("25")
+    page.click("dialog button[type=submit]")
+    page.wait_for_selector('[data-usage]:has-text("из 25 МБ")')
+    assert camera()["quota_mb"] == 25
+    layout(1360, 820)
     page.click('button[title^="Настроить"]')
     page.click('summary:has-text("Зоны")')
-    page.wait_for_selector('dialog small:has-text("Кадр")')
+    page.wait_for_selector('dialog small:text-matches("^Кадр [0-9]")')
     for x, y in [(15, 10), (250, 45), (35, 195)]:
         page.locator("canvas.zone").click(position=dict(x=x, y=y))
     page.click('button:has-text("Завершить зону")')
@@ -95,6 +115,38 @@ def exercise(page, root, port, source):
     page.wait_for_selector('small:has-text("изменилось")')
     page.click("dialog button[type=submit]")
     page.wait_for_selector("dialog", state="detached")
+    initial = camera()
+    assert initial["quota_mb"] == 25 and len(initial["zones"]) == 1
+    page.click('.camera-tools button:has-text("Зоны движения")')
+    page.wait_for_selector('dialog small:text-matches("^Кадр [0-9]")')
+    rect = page.locator("canvas.zone").bounding_box()
+    x, y = initial["zones"][0][1]
+    page.mouse.move(rect["x"] + x*rect["width"], rect["y"] + y*rect["height"])
+    page.mouse.down()
+    page.mouse.move(rect["x"] + 0.75*rect["width"], rect["y"] + 0.2*rect["height"], steps=8)
+    page.mouse.up()
+    page.click("dialog button[type=submit]")
+    page.wait_for_selector("dialog", state="detached")
+    updated = camera()
+    assert abs(updated["zones"][0][1][0] - 0.75) < 0.01
+    assert updated["quota_mb"] == 25
+    page.click('.camera-tools button:has-text("Квота")')
+    quota.fill("0")
+    page.click("dialog button[type=submit]")
+    page.wait_for_selector('[data-usage]:has-text("общий лимит")')
+    assert camera()["zones"] == updated["zones"]
+    assert camera()["quota_mb"] == 0
+    page.click("#tab-live")
+    page.click('button:has-text("Зоны движения")')
+    layout(390, 844)
+    page.wait_for_selector('dialog small:text-matches("^Кадр [0-9]")')
+    page.click('button:has-text("Удалить зону")')
+    page.click('button:has-text("Отменить шаг")')
+    page.wait_for_selector("dialog select[aria-label='Зона движения']")
+    page.keyboard.press("Escape")
+    assert camera()["zones"] == updated["zones"]
+    layout(1360, 820)
+    page.click("#tab-system")
     page.click('button:has-text("Выйти")')
     page.wait_for_selector("input[name=name]")
     page.fill("input[name=name]", "owner")
@@ -125,7 +177,14 @@ def exercise(page, root, port, source):
     page.click("#tab-archive")
     page.wait_for_selector(".review:not([hidden])")
     page.wait_for_selector(".screen canvas:not([hidden])")
-    assert page.locator("a[download]").get_attribute("href").startswith("./api/video/")
+    # A settings change may have closed a fragment shorter than 500 ms.
+    # Review the protected clip recorded before changing any settings.
+    if page.locator("a[download]").get_attribute("href") != protected:
+        snapshots.clear()
+        page.locator('.clips .list-row:has-text("Защищён")').first.click()
+        page.wait_for_selector(".review:not([hidden])")
+        page.wait_for_selector(".screen canvas:not([hidden])")
+    assert page.locator("a[download]").get_attribute("href") == protected
     assert len(snapshots) == 1 and snapshots[0].status == 200
     start = int(snapshots[0].headers["x-time"])
     page.click('.review button:has-text("+0,5")')
@@ -160,7 +219,7 @@ def main():
                     exercise(browser.new_page(), root, port, source)
                 finally:
                     browser.close()
-    print("Panel, live recovery, archive, zones, login, offline shell and frame fallback passed")
+    print("Panel, live recovery, archive, quotas, zones, login, offline shell and frame fallback passed")
 
 
 if __name__ == "__main__":
