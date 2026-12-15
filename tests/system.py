@@ -135,6 +135,9 @@ def run(root, server, port):
     control("live")
     wait(ready, 60)
     assert s("cameras")[0]["reason"] is None
+    status = s("cameras")[0]
+    assert status["codec"] == status["detector_codec"] == "H.264"
+    assert status["detector_size"] == [320, 240] and status["last_detector_input"]
     control("down")
     wait(lambda: s("cameras")[0]["status"] == "offline")
     control("live")

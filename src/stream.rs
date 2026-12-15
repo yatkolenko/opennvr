@@ -20,6 +20,9 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+// A healthy source can have a longer keyframe interval than the silence
+// watchdog. A viewer joining mid-GOP must wait for the next random access point.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
 
 // Use the profile the camera supplied. Guessing a fixed Main profile prevents
@@ -61,7 +64,7 @@ async fn subscribe(
         }
         None
     };
-    let Ok(Some(first)) = timeout(FRAME_TIMEOUT, first_key).await else {
+    let Ok(Some(first)) = timeout(JOIN_TIMEOUT, first_key).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if !valid() {

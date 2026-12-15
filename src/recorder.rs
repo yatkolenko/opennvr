@@ -33,6 +33,10 @@ pub struct Status {
     pub recording: bool,
     pub width: u16,
     pub height: u16,
+    pub codec: Option<&'static str>,
+    pub detector_size: Option<[u16; 2]>,
+    pub detector_codec: Option<&'static str>,
+    pub last_detector_input: Option<i64>,
     pub last_frame: Option<i64>,
     pub last_saved: Option<i64>,
     pub last_detection: Option<i64>,
@@ -104,6 +108,10 @@ impl Service {
                 recording: false,
                 width: 0,
                 height: 0,
+                codec: None,
+                detector_size: None,
+                detector_codec: None,
+                last_detector_input: None,
                 last_frame: None,
                 last_saved: last,
                 last_detection: None,
@@ -161,6 +169,14 @@ impl Service {
                         detector.reset();
                     }
                     Event::Frame(frame) => {
+                        {
+                            let mut state = detector_feed.state.lock().unwrap();
+                            if frame.key || state.detector_codec.is_none() {
+                                state.detector_size = Some([frame.width, frame.height]);
+                                state.detector_codec = Some(codec(&frame));
+                            }
+                            state.last_detector_input = Some(now());
+                        }
                         if let Some((jpeg, moved)) = detector.sample(&frame) {
                             let t = now();
                             *detector_feed.preview.lock().unwrap() = Some((t, jpeg));
@@ -352,6 +368,14 @@ impl DetectorGuard {
     }
 }
 
+fn codec(frame: &Frame) -> &'static str {
+    if source::is_hevc(&frame.avcc) {
+        "H.265"
+    } else {
+        "H.264"
+    }
+}
+
 struct Recorder {
     config: Camera,
     detector: DetectorGuard,
@@ -508,6 +532,9 @@ impl Recorder {
             state.last_frame = Some(t);
             state.width = stamp.frame.width;
             state.height = stamp.frame.height;
+            if stamp.frame.key || state.codec.is_none() {
+                state.codec = Some(codec(&stamp.frame));
+            }
             if self.config.mode == "motion" {
                 self.detector.update(
                     self.since,

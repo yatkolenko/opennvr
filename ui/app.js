@@ -91,7 +91,11 @@ function current() { return state.cameras.find(c => c.id === state.camera); }
 function connection(c) {
   if (!state.user.admin || state.offline || c.paused) return status(c);
   const reason = c.reason || c.detector_reason;
-  if (!reason) return status(c);
+  if (!reason) {
+    const main = c.codec && c.width && c.height && c.codec + ' ' + c.width + '×' + c.height;
+    const detector = c.detector_codec && c.detector_size && 'Анализ ' + c.detector_codec + ' ' + c.detector_size.join('×');
+    return [status(c), main, detector].filter(Boolean).join(' · ');
+  }
   const hint = {
     codec_h265:'Формат H.265 этого потока недоступен в текущей сборке', no_video:'Нет видеодорожки', auth:'Отказ в доступе',
     tcp_refused:'Соединение отклонено', tcp_unreachable:'Камера вне сети',
@@ -485,7 +489,9 @@ function storageSettings(system) {
     !system.ready && el('p', {class:'error'}, 'Хранилище недоступно'),
     el('progress', {value:system.used_mb, max:system.quota_mb, 'aria-label':'Использовано'}),
     el('p', {}, 'Занято ' + f(system.used_mb) + ' из ' + f(system.quota_mb) + '. На диске свободно ' + f(system.free_mb) + '.'),
-    form, el('small', {}, 'OpenNVR ' + system.version + ' · Время работы ' + Math.floor(system.uptime/3600) + ' ч ' + Math.floor(system.uptime/60)%60 + ' мин'));
+    form, el('small', {}, 'OpenNVR ' + system.version + (system.hevc ? ' · H.264, H.265' : ' · H.264') +
+      ' · Время работы ' + Math.floor(system.uptime/3600) + ' ч ' + Math.floor(system.uptime/60)%60 + ' мин' +
+      (system.resident_kib ? ' · Память службы ' + Math.ceil(system.resident_kib/1024) + ' МиБ' : '')));
 }
 let installPrompt;
 window.addEventListener('beforeinstallprompt', event => {

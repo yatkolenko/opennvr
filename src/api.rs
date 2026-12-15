@@ -618,6 +618,19 @@ async fn protect(
     }
     ok()
 }
+fn resident_kib() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
 async fn system(State(a): State<App>, h: HeaderMap) -> Api {
     if !a.auth(&h)?.admin {
         return Err(Code::FORBIDDEN);
@@ -626,7 +639,8 @@ async fn system(State(a): State<App>, h: HeaderMap) -> Api {
     let (quota, reserve, used) = store.usage().map_err(internal)?;
     Ok(Json(
         json!({"quota_mb":quota/1000000,"reserve_mb":reserve/1000000,"used_mb":used/1000000,
-        "free_mb":store.free().unwrap_or(0)/1000000,"ready":store.ready(),"version":env!("CARGO_PKG_VERSION"),"uptime":a.svc.started.elapsed().as_secs()}),
+        "free_mb":store.free().unwrap_or(0)/1000000,"ready":store.ready(),"version":env!("CARGO_PKG_VERSION"),
+        "resident_kib":resident_kib(),"hevc":cfg!(feature="hevc"),"uptime":a.svc.started.elapsed().as_secs()}),
     ))
 }
 #[derive(Deserialize)]
