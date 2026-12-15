@@ -192,6 +192,33 @@ struct Stamped {
     frame: Frame,
     utc: i64,
 }
+// RTSP supplies presentation time, not decode time. Preserve decode order
+// while estimating the frame period from adjacent presentation instants.
+// A forward reference picture must not add several frame periods per B-frame.
+fn set_durations(samples: &mut [Sample], previous: u32) -> u32 {
+    let mut pts: Vec<_> = samples.iter().map(|s| s.pts).collect();
+    let reordered = !pts.is_sorted();
+    pts.sort_unstable();
+    let mut periods: Vec<_> = pts
+        .windows(2)
+        .map(|p| p[1] - p[0])
+        .filter(|v| (90..=180_000).contains(v))
+        .collect();
+    if periods.is_empty() {
+        return previous;
+    }
+    periods.sort_unstable();
+    let period = periods[(periods.len() - 1) / 2] as u32;
+    for (i, s) in samples.iter_mut().enumerate() {
+        s.duration = if reordered || i + 1 == pts.len() {
+            period
+        } else {
+            (pts[i + 1] - pts[i]).clamp(1, 180_000) as u32
+        };
+    }
+    period
+}
+
 struct Segment {
     clip: Clip,
     writer: Writer,
@@ -216,6 +243,7 @@ impl Segment {
             protected: false,
         };
         let init = media::init(&s.frame.avcc, s.frame.width, s.frame.height);
+        store.reserve(cam, init.len() as u64, init.len() as u64)?;
         let writer = Writer::create(&store.part(&clip)?, &init)?;
         Ok(Self {
             clip,
@@ -232,13 +260,6 @@ impl Segment {
     }
     fn push(&mut self, frame: Frame) {
         let pts = frame.pts - self.first;
-        if let Some(prev) = self.batch.last_mut() {
-            let diff = pts - prev.pts;
-            if (90..=180_000).contains(&diff) {
-                self.period = diff as u32;
-                prev.duration = self.period;
-            }
-        }
         self.bytes += frame.data.len();
         self.batch.push(Sample {
             data: frame.data,
@@ -251,6 +272,7 @@ impl Segment {
         if self.batch.is_empty() {
             return Ok(());
         }
+        self.period = set_durations(&mut self.batch, self.period);
         let frag = media::fragment(self.sequence, self.base, &self.batch);
         ensure!(!frag.is_empty());
         self.written += frag.len() as u64;
@@ -511,5 +533,25 @@ impl Recorder {
             s.flush(&self.store, &self.feed)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reordered_video_does_not_inflate_duration() {
+        let mut batch: Vec<_> = [0, 3, 1, 2, 6, 4, 5]
+            .iter()
+            .map(|t| Sample {
+                data: Bytes::new(),
+                key: *t == 0,
+                pts: t * 9000,
+                duration: 4500,
+            })
+            .collect();
+        assert_eq!(set_durations(&mut batch, 4500), 9000);
+        assert_eq!(batch.iter().map(|s| s.duration).sum::<u32>(), 63000);
+        assert_eq!(batch[1].pts, 27000);
     }
 }
