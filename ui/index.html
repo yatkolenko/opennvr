@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c1015">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>OpenNVR</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <path id="live" d="M3 5h12v14H3z M15 10l6-4v12l-6-4"/>
+      <path id="archive" d="M3 4h18v5H3z M5 9v11h14V9 M10 13h4"/>
+      <path id="events" d="M2 12h5l3-9 4 18 3-9h5"/>
+      <path id="alerts" d="M10 20q2 3 4 0M4 17h16q-2-2-2-7a6 6 0 00-12 0q0 5-2 7zM12 2v2"/>
+      <path id="system" d="M3 6h3m5 0h10M3 12h10m5 0h3M3 18h3m5 0h10M6 4h5v4H6zM13 10h5v4h-5zM6 16h5v4H6z"/>
+      <path id="exit" d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/>
+      <path id="prev" d="m15 6-6 6 6 6"/>
+      <path id="next" d="m9 6 6 6-6 6"/>
+      <path id="up" d="M6 15l6-6 6 6"/>
+      <path id="down" d="M6 9l6 6 6-6"/>
+      <path id="add" d="M4 12h16M12 4v16"/>
+      <path id="minus" d="M4 12h16"/>
+      <path id="close" d="M6 6l12 12M6 18 18 6"/>
+      <path id="check" d="m4 12 5 5L20 6"/>
+      <path id="full" d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/>
+      <path id="focus" d="M2 4h13v16H2zM18 5h4v5h-4zM18 14h4v5h-4z"/>
+      <path id="one" d="M3 4h18v16H3z"/>
+      <path id="two" d="M2 4h8v16H2zM14 4h8v16h-8z"/>
+      <path id="four" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>
+      <path id="all" d="M3 3h3v3H3zM11 3h3v3h-3zM19 3h3v3h-3zM3 11h3v3H3zM11 11h3v3h-3zM19 11h3v3h-3zM3 19h3v3H3zM11 19h3v3h-3zM19 19h3v3h-3z"/>
+      <path id="star" d="M12 3l2.8 5.7L21 10l-4.5 4.3 1 6.3-5.5-3-5.5 3 1-6.3L3 10l6.2-1.3z"/>
+      <path id="refresh" d="M20 5v6h-6m6 0A8 8 0 1 0 19 16"/>
+      <path id="edit" d="M4 16 17 3l4 4L8 20H4zM14 6l4 4"/>
+      <path id="lock" d="M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/>
+      <path id="unlock" d="M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0M12 14v3"/>
+      <path id="gap" d="M2 8q9-8 20 0M5 12q6-6 14 0M8 16q4-3 8 0M12 19v1M3 3l18 18"/>
+      <path id="download" d="M3 16v5h18v-5M12 3v13m-5-5 5 5 5-5"/>
+      <path id="timeline" d="M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M12 7v5l3 2"/>
+      <path id="pin" d="M5 3h14v18l-7-5-7 5z"/>
+      <path id="photo" d="M3 7h4l2-3h6l2 3h4v13H3z M8 13a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/>
+      <path id="zone" d="M3 6h4v4H3zM16 2h4v4h-4zM17 16h4v4h-4zM5 17h4v4H5zM7 7l9-3M19 6v10M9 19l8-1M6 17 5 10"/>
+    </defs>
+  </svg>
+  <div id="app">
+    <div class="loading">
+      <img src="./icon.svg" width="56" height="56" alt="OpenNVR">
+      <noscript>Для просмотра камер включите JavaScript.</noscript>
+    </div>
+  </div>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

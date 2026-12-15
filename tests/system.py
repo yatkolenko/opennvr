@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Exercise the actual service against loopback RTSP. Never targets a running NAS."""
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import subprocess as sp
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+BINARY = Path(os.environ.get("OPENNVR_TEST_BINARY", "target/debug/opennvr")).resolve()
+
+
+def wait(predicate, seconds=15):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.15)
+    raise AssertionError(f"condition timed out at line {predicate.__code__.co_firstlineno}")
+
+
+def decode(file):
+    data = sp.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+                           "-show_entries", "stream=codec_name,width,height,nb_read_frames", "-of", "json", file])
+    stream = json.loads(data)["streams"][0]
+    assert (stream["codec_name"], stream["width"], stream["height"]) == ("h264", 320, 240)
+    assert int(stream["nb_read_frames"]) > 0
+    sp.run(["ffmpeg", "-v", "error", "-xerror", "-i", file, "-f", "null", "-"], check=True)
+    return int(stream["nb_read_frames"])
+
+
+class TestServer:
+    def __init__(self, path):
+        self.data = path
+        self.process = None
+        self.owner = dict(name="owner", password=secrets.token_urlsafe(24))
+
+    def start(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = "127.0.0.1:" + str(sock.getsockname()[1])
+        self.origin = "http://" + addr
+        self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.csrf = ""
+        self.process = sp.Popen([BINARY], env={**os.environ, "OPENNVR_DATA": str(self.data),
+                                              "OPENNVR_BIND": addr, "OPENNVR_SECURE": "0"})
+        if not self.data.exists():
+            time.sleep(1)
+            assert not self.data.exists()
+            self.data.mkdir(mode=0o700)
+
+        def ready():
+            assert self.process.poll() is None
+            try:
+                return self.request("session")
+            except (OSError, TimeoutError):
+                return None
+
+        if wait(ready)["setup"]:
+            self.request("setup", {**self.owner, "token": (self.data / "setup.token").read_text()})
+        else:
+            self.request("login", self.owner)
+
+    def stop(self, crash=False):
+        if self.process and self.process.poll() is None:
+            (self.process.kill if crash else self.process.terminate)()
+            self.process.wait(timeout=15)
+            if not crash:
+                assert self.process.returncode == 0
+
+    def request(self, path, body=None, code=200, **headers):
+        if body is not None:
+            headers = {"Content-Type": "application/json", "X-CSRF": self.csrf, **headers}
+            body = json.dumps(body).encode()
+        req = urllib.request.Request(self.origin + "/api/" + path, body, headers)
+        try:
+            with self.client.open(req, timeout=20) as reply:
+                assert reply.status == code
+                if reply.headers.get_content_type() != "application/json":
+                    return reply.read()
+                result = json.load(reply)
+                if isinstance(result, dict) and "csrf" in result:
+                    self.csrf = result["csrf"]
+                return result
+        except urllib.error.HTTPError as error:
+            assert error.code == code, (path.split("?")[0], error.code, code)
+        return None
+
+
+def run(root, server, port):
+    s = server.request
+    server.start()
+    s("system", {"quota_mb": 80, "reserve_mb": 1}, 403, **{"X-CSRF": "invalid"})
+    s("system", {"quota_mb": 80, "reserve_mb": 1})
+    camera = dict(name="Counter", mode="continuous", zones=[], sensitivity=100, pre=5,
+                  post=2, priority=5, days=0)
+    cid = s("cameras", dict(camera, url=f"rtsp://127.0.0.1:{port}/stream"))["id"]
+    query = f"?camera={cid}&from={int(time.time() * 1000)-3600000}&to={int(time.time() * 1000)+3600000}"
+    media = server.data / "archive"
+
+    def ready():
+        cam = s("cameras")[0]
+        assert "url" not in cam and "secret" not in cam and "password" not in cam
+        return cam["last_saved"] if cam["recording"] else None
+
+    def control(mode):
+        (root / "mode").write_text(mode)
+
+    for i in range(3):
+        wait(ready)
+        assert s(f"cameras/{cid}/snapshot").startswith(b"\xff\xd8")
+        time.sleep(0.25)
+        server.stop(crash=True)
+        assert len(list(media.glob("*.part"))) == 1
+        restart = time.monotonic()
+        server.start()
+        clips = s("archive" + query)
+        assert len(clips) == i + 1
+        frames = decode(media / (cid + "_" + str(clips[-1]["start"]) + "_" + clips[-1]["id"] + ".mp4"))
+        wait(ready)
+        assert time.monotonic() - restart < 90
+        print(f"crash {i + 1}: {frames} frames recovered, first durable write within {time.monotonic()-restart:.1f}s")
+    control("stall")
+    wait(lambda: s("cameras")[0]["status"] == "stalled", 20)
+    control("live")
+    wait(ready, 60)
+    control("down")
+    wait(lambda: s("cameras")[0]["status"] == "offline")
+    control("live")
+    wait(ready, 60)
+    events = s("events" + query)
+    assert all(any(e["kind"] == k and e["end"] is not None for e in events) for k in ("offline", "stalled", "restart"))
+    control("still")
+    s("cameras", dict(camera, id=cid, mode="motion"))
+    time.sleep(3)
+    assert not s("cameras")[0]["recording"]
+    control("live")
+    wait(ready)
+    control("still")
+    wait(lambda: not s("cameras")[0]["recording"])
+    assert any(e["kind"] == "motion" and e["video"] for e in s("events" + query))
+    clips = s("archive" + query)
+    assert len(set(c["id"] for c in clips)) == len(clips)
+    video = "video/" + clips[0]["id"]
+    assert s(video, code=206, Range="bytes=4-7") == b"ftyp"
+    s(video + "/protect", {"protected": True})
+    viewer = dict(name="viewer", password=secrets.token_urlsafe(22))
+    s("users", dict(viewer, cameras=[]))
+    s("logout", {})
+    s(video, code=401)
+    s("login", viewer)
+    assert s("cameras") == []
+    s(video, code=404)
+    s("archive" + query, code=404)
+    s(f"cameras/{cid}/snapshot", code=404)
+    s("system", code=403)
+    server.stop()
+    # Simulate the durable rename having happened before the SQLite INSERT.
+    with sqlite3.connect(server.data / "index.sqlite") as db:
+        db.execute("DELETE FROM clips WHERE id=?", [clips[-1]["id"]])
+    for _ in range(2):
+        server.start()
+        assert len(s("archive" + query)) == len(clips)
+        server.stop()
+    files = list(media.glob("*.mp4"))
+    assert len(files) == len(clips)
+    print("verified clips:", len(files), "decoded frames:", sum(map(decode, files)))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        test = TestServer(root / "volume")
+        rtsp = sp.Popen([sys.executable, "tests/rtsp_fixture.py", "--port", "0", "--control", root / "mode"],
+                        text=True, stdout=sp.PIPE)
+        try:
+            run(root, test, int(rtsp.stdout.readline()))
+        finally:
+            test.stop()
+            rtsp.terminate()
+            rtsp.wait(timeout=10)

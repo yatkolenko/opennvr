@@ -1,0 +1,817 @@
+import { liveView, zoneEditor } from './live.js';
+import { archiveView, activityView } from './archive.js';
+
+// Nodes always receive camera names and other remote strings as text.
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat().filter(x => x != null && x !== false));
+  return node;
+}
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'glyph');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', '#' + name);
+  svg.append(use);
+  return svg;
+}
+function btn(label, onclick, symbol, cls = '') {
+  return el('button', { type:'button', class:cls, onclick }, symbol && icon(symbol), label);
+}
+function action(symbol, label, onclick, cls = '') {
+  const button = btn(null, onclick, symbol, 'square ' + cls);
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  return button;
+}
+function field(name, control, hint) {
+  return el('label', { class:'field' }, name, control, hint && el('small', {}, hint));
+}
+function check(label, checked, onchange) {
+  return el('label', { class:'check' }, el('input', {type:'checkbox', checked, onchange}), label);
+}
+function select(label, options, value, onchange) {
+  const node = el('select', {'aria-label':label, onchange},
+    Object.entries(options).map(([v, name]) => el('option', {value:v}, name)));
+  node.value = value;
+  return node;
+}
+function empty(title, detail, button, symbol = 'live') {
+  return el('section', { class:'empty' }, icon(symbol), el('h2', {}, title),
+    detail && el('p', {}, detail), button);
+}
+const byId = id => document.getElementById(id);
+const app = byId('app');
+const state = {
+  user:null, csrf:null, cameras:[], camera:null, day:null, section:'live',
+  offline:false, prefs:{}, at:null,
+};
+const sections = {live:'Онлайн', archive:'Архив', events:'События', alerts:'Уведомления', system:'Система'};
+const modes = { motion:'По движению', continuous:'Непрерывно', off:'Запись выключена' };
+const statuses = {
+  online:'В сети', connecting:'Подключение', offline:'Нет связи с камерой',
+  auth:'Проверьте доступ к камере', stalled:'Кадр застыл', storage:'Ошибка записи',
+};
+const eventNames = {
+  motion:'Движение', offline:'Нет связи', stalled:'Кадр застыл', auth:'Отказ в доступе',
+  storage:'Ошибка записи', clock:'Изменение времени', restart:'Перезапуск',
+  online:'Связь восстановлена',
+};
+let screen, session, view, toastId;
+function toast(message) {
+  const node = byId('toast');
+  node.textContent = message;
+  node.hidden = false;
+  clearTimeout(toastId);
+  toastId = setTimeout(() => { node.hidden = true; }, 4200);
+}
+function preferenceKey() { return 'opennvr:' + state.user.name; }
+function save() {
+  try { localStorage.setItem(preferenceKey(), JSON.stringify(state.prefs)); }
+  catch { toast('Браузер не сохраняет настройки'); }
+}
+function preference(key, value) {
+  state.prefs[key] = value;
+  save();
+}
+function ordered() {
+  const order = state.prefs.order || [];
+  const rank = c => order.includes(c.id) ? order.indexOf(c.id) : order.length;
+  return [...state.cameras].sort((a,b) => rank(a) - rank(b));
+}
+function current() { return state.cameras.find(c => c.id === state.camera); }
+function status(c) { return state.offline ? 'Сервер недоступен' : statuses[c.status] || 'Нет данных'; }
+
+// Format in the selected time zone. Convert each midnight independently for DST.
+let zone, clock, calendar;
+function setZone(tz) {
+  zone = tz || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  clock = new Intl.DateTimeFormat('ru-RU', {timeZone:zone, hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  calendar = new Intl.DateTimeFormat('sv-SE', {timeZone:zone, year:'numeric', month:'2-digit', day:'2-digit'});
+}
+setZone();
+function day(ms = Date.now()) { return calendar.format(ms); }
+function time(ms) { return ms == null ? '—' : clock.format(ms); }
+function stamp(ms) {
+  if (ms == null) return '—';
+  return (day(ms) === day() ? '' : day(ms).split('-').reverse().join('.') + ' ') + time(ms);
+}
+function shifted(date, delta) {
+  return new Date(Date.parse(date + 'T00:00:00Z') + delta * 86400000).toISOString().slice(0,10);
+}
+function midnight(date) {
+  // Use the first local instant of a date, even if a clock change skips 00:00.
+  const utc = Date.parse(date + 'T00:00:00Z');
+  let lo = utc - 86400000, hi = utc + 86400000;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (day(mid) < date) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function interval() {
+  return [midnight(state.day), midnight(shifted(state.day, 1))];
+}
+function online(failed) {
+  state.offline = failed;
+  if (byId('network')) byId('network').hidden = !failed;
+}
+
+async function request(path, {body, binary, signal, timeout = 12000} = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const scope = session?.signal;
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, {once:true});
+  scope?.addEventListener('abort', abort, {once:true});
+  if (signal?.aborted || scope?.aborted) abort();
+  try {
+    const opts = {cache:'no-store', signal:controller.signal, redirect:'error'};
+    if (body != null) {
+      opts.method = 'POST';
+      opts.headers = {'Content-Type':'application/json'};
+      if (state.csrf) opts.headers['X-CSRF'] = state.csrf;
+      opts.body = JSON.stringify(body);
+    }
+    const response = await fetch('./api/' + path, opts);
+    if (response.status === 401 && state.user) login(false, 'Сеанс истёк. Войдите снова.');
+    if (!response.ok) {
+      const error = new Error(({
+        400:'Проверьте заполненные поля', 401:'Нужно войти в систему', 403:'Нет доступа',
+        404:'Данные не найдены', 409:'Такая запись уже существует', 422:'Проверьте параметры',
+        429:'Слишком много попыток. Попробуйте позже.',
+      })[response.status] || 'Сервер не смог выполнить запрос');
+      error.status = response.status;
+      throw error;
+    }
+    if (binary) return {blob:await response.blob(), time:Number(response.headers.get('X-Time')) || null};
+    return response.status === 204 ? {} : await response.json();
+  } catch (e) {
+    if (e.status || scope?.aborted || signal?.aborted) throw e;
+    throw new Error('Нет ответа от сервера');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    scope?.removeEventListener('abort', abort);
+  }
+}
+function post(path, body) { return request(path, {body}); }
+function brand() {
+  return el('div', {class:'brand'}, el('img', {src:'./icon.svg', alt:'', width:38, height:38}),
+    el('span', {}, 'Open', el('b', {}, 'NVR')));
+}
+function input(type, attrs = {}) {
+  return el('input', {type, ...attrs});
+}
+function nameInput() {
+  return input('text', {required:true, maxlength:64, autocomplete:'username', name:'name'});
+}
+function passwordInput(fresh = true) {
+  return input('password', {
+    required:true, minlength:fresh ? 12 : null, maxlength:128, name:'password',
+    autocomplete:fresh ? 'new-password' : 'current-password',
+  });
+}
+function formWithSubmit(label, submit, ...items) {
+  const send = el('button', {type:'submit', class:'primary'}, label);
+  const error = el('p', {class:'error', role:'alert'});
+  const form = el('form', {class:'stack',method:'post'}, items, error, send);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (send.disabled) return;
+    error.textContent = '';
+    send.disabled = true;
+    try { await submit(); }
+    catch (e) { error.textContent = e.message; }
+    finally { send.disabled = false; }
+  });
+  return form;
+}
+function clearSession() {
+  screen?.abort();
+  session?.abort();
+  session = null;
+  document.querySelectorAll('dialog').forEach(x => x.close());
+  app.replaceChildren();
+  byId('toast').hidden = true;
+  Object.assign(state, {user:null, csrf:null, cameras:[], camera:null, prefs:{}, offline:false, day:null, at:null});
+  view = null;
+}
+function login(setup, message) {
+  clearSession();
+  document.title = 'OpenNVR';
+  const username = nameInput(), password = passwordInput(setup);
+  const token = input('password', {required:true, maxlength:128, autocomplete:'one-time-code'});
+  const loginForm = formWithSubmit(setup ? 'Создать аккаунт' : 'Войти', async () => {
+    const data = {name:username.value.trim(), password:password.value};
+    if (setup) data.token = token.value.trim();
+    try { await start(await post(setup ? 'setup' : 'login', data)); }
+    catch (e) {
+      if (e.status === 403) throw new Error(setup ? 'Проверьте код установки' : 'Проверьте имя и пароль');
+      throw e;
+    } finally { password.value = ''; }
+  }, setup && field('Код установки', token), field('Имя пользователя', username),
+  field('Пароль', password, setup ? 'От 12 до 128 символов' : null));
+  app.append(el('div', {class:'gate'}, el('main', {class:'card auth stack'},
+    brand(), el('h1', {}, setup ? 'Создание владельца' : 'Вход в систему'),
+    message && el('p', {role:'alert'}, message),
+    !isSecureContext && el('p', {class:'warning'}, 'Соединение не защищено. Для входа используйте HTTPS.'),
+    loginForm)));
+  (setup ? token : username).focus();
+}
+async function logout() {
+  try {
+    await post('logout', {});
+    history.replaceState(null, '', location.pathname);
+    login(false);
+  } catch (e) { toast(e.message); }
+}
+
+function navigate(section, camera = state.camera, at = null) {
+  state.section = section;
+  state.camera = camera;
+  state.at = at;
+  if (at != null) state.day = day(at);
+  if (camera !== state.prefs.current) preference('current', camera);
+  const hash = new URLSearchParams({day:state.day});
+  if (camera) hash.set('camera', camera);
+  if (at != null) hash.set('at', at);
+  history.replaceState(null, '', '#' + section + '?' + hash);
+  render();
+}
+function followLink() {
+  const [section, params] = location.hash.slice(1).split('?');
+  const query = new URLSearchParams(params);
+  const date = query.get('day'), at = Number(query.get('at'));
+  state.day = /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) ? date : day();
+  const camera = state.cameras.find(c => c.id === query.get('camera'))?.id || state.camera;
+  navigate(Object.hasOwn(sections, section) ? section : 'live', camera, at > 0 && at < 1e14 ? at : null);
+}
+function updateCameraSelect() {
+  const select = byId('camera');
+  if (!select) return;
+  select.replaceChildren(...ordered().map(c => el('option', {value:c.id}, c.name)));
+  if (!state.cameras.length) select.append(el('option', {value:''}, 'Нет камер'));
+  select.disabled = !state.cameras.length;
+  select.value = state.camera || '';
+}
+function setDay(value) {
+  if (!value || value < '1970-01-02' || value > '9999-12-30') { byId('date').value = state.day; return; }
+  state.day = value;
+  navigate(state.section);
+}
+function shell() {
+  const nav = el('nav', {'aria-label':'Разделы'}, Object.entries(sections).map(([id, label]) => {
+    const tab = btn(el('span', {}, label), () => navigate(id), id, 'tab');
+    tab.id = 'tab-' + id;
+    return tab;
+  }));
+  const camera = el('select', {id:'camera', 'aria-label':'Камера', onchange:e => navigate(state.section, e.target.value)});
+  const date = input('date', {id:'date', min:'1970-01-02', max:'9999-12-30', 'aria-label':'Дата', onchange:e => setDay(e.target.value)});
+  app.replaceChildren(el('div', {class:'shell'},
+    el('aside', {}, brand(), nav,
+      el('div', {class:'account'}, el('span', {class:'truncate'}, state.user.name), action('exit', 'Выйти', logout))),
+    el('main', {class:'content'},
+      el('header', {}, el('h1', {id:'page-title'}), camera,
+        el('div', {class:'datebar'}, action('prev', 'Предыдущий день', () => setDay(shifted(state.day,-1))),
+          date, action('next', 'Следующий день', () => setDay(shifted(state.day,1))))),
+      el('div', {class:'warning row', id:'network', role:'alert', hidden:true},
+        icon('gap'), 'Нет связи с сервером', btn('Повторить', refresh)),
+      el('div', {id:'view'}))));
+  updateCameraSelect();
+}
+function render() {
+  if (!state.user || !byId('view')) return;
+  screen?.abort();
+  screen = new AbortController();
+  const section = state.section, root = byId('view');
+  root.replaceChildren();
+  document.title = sections[section] + ' · OpenNVR';
+  for (const id of Object.keys(sections)) {
+    const tab = byId('tab-' + id);
+    if (id === section) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  }
+  byId('page-title').textContent = sections[section];
+  byId('camera').value = state.camera || '';
+  byId('date').value = state.day;
+  const ctx = {
+    root, signal:screen.signal, state, el, btn, action, field, check, select, empty, icon,
+    request, post, toast, preference, current, ordered, navigate, render, interval,
+    time, stamp, day, status, modes, eventNames, cameraEditor, refresh,
+  };
+  if (!current() && !['system','alerts'].includes(section)) {
+    root.append(empty('Нет камер', state.user.admin ? 'Подключите камеру с потоком RTSP.' : 'Обратитесь к владельцу для доступа к камерам.',
+      state.user.admin && btn('Добавить камеру', () => cameraEditor(), 'add', 'primary')));
+    view = null;
+    return;
+  }
+  view = ({live:liveView, archive:archiveView, events:activityView, alerts:alertsView, system:systemView})[section](ctx);
+}
+function modal(title) {
+  const box = el('dialog', {'aria-label':title});
+  const controller = new AbortController();
+  const close = () => box.close();
+  box.addEventListener('close', () => { controller.abort(); box.remove(); }, {once:true});
+  box.append(el('div', {class:'row between'}, el('h2', {}, title), action('close', 'Закрыть', close)));
+  document.body.append(box);
+  box.showModal();
+  return {box, close, signal:controller.signal};
+}
+function numeric(value, min, max) {
+  return input('number', {value, min, max, required:true});
+}
+function cameraEditor(camera) {
+  const c = camera || {};
+  const {box, close, signal} = modal(camera ? 'Настройки камеры' : 'Новая камера');
+  const name = input('text', {value:c.name, required:true, maxlength:64, autocomplete:'off'});
+  const connection = {type:'url', autocomplete:'off', placeholder:'rtsp://camera.invalid/stream'};
+  const url = el('input', {...connection, required:!camera});
+  const sub = el('input', connection);
+  const username = input('text', {autocomplete:'off'});
+  const password = input('password', {autocomplete:'new-password'});
+  const clearLogin = check('Подключаться без пароля', false, e => {
+    username.disabled = password.disabled = e.target.checked;
+  });
+  const clearSub = check('Отключить второй поток', false, e => { sub.disabled = e.target.checked; });
+  const mode = select('Режим записи', modes, c.mode || 'motion');
+  const pre = numeric(c.pre ?? 5, 0, 60), postroll = numeric(c.post ?? 90, 0, 3600);
+  const priority = numeric(c.priority ?? 5, 1, 10), days = numeric(c.days || 0, 0, 3650);
+  const zone = zoneEditor({camera, signal, request, el, btn, field, stamp, toast});
+  const settings = formWithSubmit(camera ? 'Сохранить' : 'Добавить камеру', async () => {
+    const data = {
+      id:c.id, name:name.value.trim(), mode:mode.value, pre:+pre.value, post:+postroll.value,
+      priority:+priority.value, days:+days.value, ...zone.read(),
+    };
+    for (const [field, value] of [['url',url.value.trim()], ['sub_url',sub.value.trim()]]) {
+      if (!value) continue;
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'rtsp:' || parsed.username || parsed.password || parsed.hash)
+        throw new Error('Укажите RTSP-адрес без имени пользователя, пароля и фрагмента.');
+      data[field] = value;
+    }
+    if (username.value) data.username = username.value;
+    if (password.value) data.password = password.value;
+    if (sub.disabled) data.sub_url = '';
+    if (username.disabled) data.username = data.password = '';
+    await post('cameras', data);
+    close();
+    toast(camera ? 'Настройки сохранены' : 'Камера добавлена');
+    await refresh();
+    render();
+  }, field('Название', name), field('Режим записи', mode),
+  el('details', {open:!camera}, el('summary', {}, 'Подключение'),
+    el('div', {class:'stack'},
+      camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
+      field('Основной поток RTSP', url, 'Укажите данные для входа отдельно от адреса.'),
+      field('Второй поток для анализа', sub, 'Необязательно'), camera && clearSub,
+      el('div', {class:'pair'}, field('Пользователь', username), field('Пароль', password)), camera && clearLogin)),
+  zone.node,
+  el('details', {}, el('summary', {}, 'Запись и хранение'),
+    el('div', {class:'stack'},
+      el('div', {class:'pair'}, field('До движения, с', pre), field('После движения, с', postroll)),
+      el('div', {class:'pair'}, field('Приоритет', priority, '1 — удалять первым, 10 — последним'), field('Срок, дней', days, '0 — без ограничения по возрасту')))));
+  box.append(settings);
+  name.focus();
+}
+function userEditor(user) {
+  const {box, close} = modal(user ? 'Доступ к камерам' : 'Новый пользователь');
+  const name = nameInput(), password = passwordInput();
+  if (user) {
+    name.value = user.name;
+    name.readOnly = true;
+    password.required = false;
+  }
+  const access = new Set(user?.cameras || []);
+  const checks = ordered().map(c => check(c.name, access.has(c.id), e => {
+    if (e.target.checked) access.add(c.id);
+    else access.delete(c.id);
+  }));
+  box.append(formWithSubmit('Сохранить', async () => {
+    await post('users', {name:name.value.trim(), password:password.value, cameras:[...access]});
+    close();
+    render();
+  }, field('Имя пользователя', name), field('Новый пароль', password, user ? 'Оставьте пустым, чтобы сохранить пароль' : 'От 12 до 128 символов'),
+  el('fieldset', {}, el('legend', {}, 'Доступ к камерам'), checks)));
+  if (user) box.append(btn('Закрыть доступ', async () => {
+    if (!confirm('Удалить пользователя ' + user.name + '?')) return;
+    try {
+      await post('users/remove', {name:user.name});
+      close();
+      render();
+    } catch (e) { box.append(el('p', {class:'error'}, e.message)); }
+  }, 'unlock', 'danger'));
+}
+function cameraSettings() {
+  const order = ordered();
+  function move(i, step) {
+    const target = i + step;
+    [order[i],order[target]] = [order[target],order[i]];
+    preference('order', order.map(x => x.id));
+    updateCameraSelect();
+    render();
+    byId('sort-' + target).focus();
+  }
+  const rows = order.map((c, i) => {
+    const up = action('up', 'Переместить выше', () => move(i,-1));
+    const down = action('down', 'Переместить ниже', () => move(i,1));
+    up.disabled = i === 0;
+    down.disabled = i === order.length - 1;
+    const favorite = (state.prefs.favorites || []).includes(c.id);
+    const star = action('star', 'Избранное', () => {
+      const set = new Set(state.prefs.favorites || []);
+      if (favorite) set.delete(c.id);
+      else set.add(c.id);
+      preference('favorites', [...set]);
+      render();
+      byId('sort-' + i).focus();
+    });
+    star.setAttribute('aria-pressed', String(favorite));
+    star.id = 'sort-' + i;
+    return el('div', {class:'config-row'}, el('div', {class:'grow'},
+      el('strong', {}, c.name), el('small', {}, modes[c.mode]),
+      el('small', {'data-camera':c.id}, status(c))),
+    el('div', {class:'row tight'}, star, up, down,
+      state.user.admin && action('edit', 'Настроить ' + c.name, () => cameraEditor(c))));
+  });
+  return el('section', {class:'card'}, el('div', {class:'row wrap between'},
+    el('h2', {}, 'Камеры'), state.user.admin && btn('Добавить', () => cameraEditor(), 'add', 'primary')),
+    rows.length ? rows : el('p', {}, 'Нет доступных камер'));
+}
+function storageSettings(system) {
+  const quota = numeric(system.quota_mb, 1, 1e9), reserve = numeric(system.reserve_mb, 0, 1e9);
+  const f = n => Number(n).toLocaleString('ru-RU') + ' МБ';
+  const form = formWithSubmit('Сохранить', async () => {
+    if ((+quota.value < system.used_mb || +reserve.value > system.free_mb) && !confirm('Изменение лимитов может привести к удалению старых записей. Продолжить?')) return;
+    await post('system', {quota_mb:+quota.value, reserve_mb:+reserve.value});
+    toast('Параметры хранения сохранены');
+    render();
+  }, el('div', {class:'pair'}, field('Квота, МБ', quota), field('Резерв, МБ', reserve)));
+  return el('section', {class:'card stack'}, el('h2', {}, 'Архив'),
+    !system.ready && el('p', {class:'error'}, 'Хранилище недоступно'),
+    el('progress', {value:system.used_mb, max:system.quota_mb, 'aria-label':'Использовано'}),
+    el('p', {}, 'Занято ' + f(system.used_mb) + ' из ' + f(system.quota_mb) + '. На диске свободно ' + f(system.free_mb) + '.'),
+    form, el('small', {}, 'OpenNVR ' + system.version + ' · Время работы ' + Math.floor(system.uptime/3600) + ' ч ' + Math.floor(system.uptime/60)%60 + ' мин'));
+}
+let installPrompt;
+window.addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  installPrompt = event;
+  if (byId('install')) byId('install').hidden = false;
+});
+function systemView({root, signal}) {
+  const timezones = Intl.supportedValuesOf?.('timeZone') || [];
+  const zones = Object.fromEntries([...new Set([zone, 'UTC', ...timezones])].map(x => [x, x]));
+  const tz = select('Часовой пояс', zones, zone, e => {
+    const today = state.day === day();
+    setZone(e.target.value);
+    preference('zone', zone);
+    syncAlerts();
+    if (today) state.day = day();
+    navigate('system');
+  });
+  const install = btn('Установить на устройство', async () => {
+    const prompt = installPrompt;
+    installPrompt = null;
+    install.hidden = true;
+    if (prompt) await prompt.prompt();
+  }, 'download');
+  install.hidden = !installPrompt;
+  install.id = 'install';
+  const profile = el('section', {class:'card stack'}, el('h2', {}, 'Профиль'),
+    el('div', {class:'row between wrap'}, el('span', {}, state.user.name), btn('Выйти', logout, 'exit')),
+    field('Часовой пояс', tz), install);
+  const list = cameraSettings();
+  const left = el('div', {class:'stack'}, list);
+  const right = el('div', {class:'stack'}, profile);
+  root.append(el('div', {class:'columns'}, left, right));
+  function retry(target) {
+    if (!signal.aborted) target.append(btn('Повторить загрузку', render, 'refresh'));
+  }
+  if (state.user.admin) {
+    request('system', {signal}).then(s => right.prepend(storageSettings(s))).catch(() => retry(right));
+    request('users', {signal}).then(users => {
+      const rows = users.map(u => el('div', {class:'config-row'},
+        el('div', {}, el('strong', {}, u.name), el('small', {}, u.admin ? 'Владелец' : 'Камер доступно ' + u.cameras.length)),
+        !u.admin && action('edit','Изменить доступ', () => userEditor(u))));
+      left.append(el('section', {class:'card'},
+        el('div', {class:'row between wrap'}, el('h2', {}, 'Пользователи'),
+          btn('Добавить', () => userEditor(), 'add')), rows));
+    }).catch(() => retry(left));
+  }
+  return {update() {
+    for (const row of list.querySelectorAll('[data-camera]')) {
+      const c = state.cameras.find(x => x.id === row.dataset.camera);
+      row.textContent = c ? status(c) + (c.last_saved ? ' · Запись ' + stamp(c.last_saved) : '') : 'Нет данных';
+    }
+  }};
+}
+
+function canNotify() { return 'Notification' in window && isSecureContext; }
+function permitted() { return canNotify() && Notification.permission === 'granted'; }
+async function notify(title, options) {
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (reg?.active && reg.scope === new URL('./',location.href).href) return reg.showNotification(title, options);
+  const item = new Notification(title, options);
+  item.onclick = () => {
+    window.focus();
+    if (state.user && options.data) navigate('events', options.data.camera, options.data.start);
+    item.close();
+  };
+}
+const defaultTypes = ['motion','offline','stalled','online','storage','auth'];
+function canPush() {
+  return canNotify() && 'serviceWorker' in navigator && 'PushManager' in window;
+}
+async function registration() {
+  const reg = await navigator.serviceWorker.getRegistration();
+  if (!reg?.active || reg.scope !== new URL('./', location.href).href)
+    throw new Error('Веб-приложение ещё не готово. Перезагрузите страницу.');
+  return reg.pushManager;
+}
+function saveAlerts(patch) {
+  preference('alerts', {...(state.prefs.alerts || {}), ...patch});
+}
+async function subscribe(create) {
+  const scope = session.signal;
+  const manager = await registration();
+  let subscription = await manager.getSubscription();
+  if (!subscription && create) {
+    const {key} = await request('push');
+    if (scope.aborted) return;
+    const bytes = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+    subscription = await manager.subscribe({userVisibleOnly:true, applicationServerKey:bytes});
+  }
+  if (scope.aborted) return;
+  if (!subscription) {
+    saveAlerts({device:null});
+    throw new Error('Включите фоновую доставку ещё раз.');
+  }
+  const cfg = state.prefs.alerts || {};
+  const cameras = state.cameras.map(x => x.id).filter(id => !cfg.cameras || cfg.cameras.includes(id));
+  const quiet = cfg.start && cfg.end;
+  const {id} = await post('push', {
+    action:'subscribe', subscription:subscription.toJSON(), cameras,
+    types:cfg.types || defaultTypes, start:quiet ? cfg.start : '', end:quiet ? cfg.end : '', zone,
+  });
+  if (!scope.aborted) saveAlerts({enabled:true, device:id});
+}
+let syncTimer;
+function syncAlerts() {
+  if (!state.prefs.alerts?.device || !canPush()) return;
+  const {signal} = session;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => {
+    if (signal.aborted || !state.prefs.alerts?.device) return;
+    try { await subscribe(false); }
+    catch {
+      if (!signal.aborted) toast('Сервер не подтвердил настройки фоновой доставки');
+    }
+  }, 450);
+}
+async function disableAlerts() {
+  clearTimeout(syncTimer);
+  const scope = session.signal;
+  const id = state.prefs.alerts?.device;
+  if (id) {
+    try { await post('push', {action:'unsubscribe',id}); }
+    catch (e) { if (e.status !== 404) throw e; }
+    if (!scope.aborted && canPush()) {
+      const manager = await registration();
+      const sub = await manager.getSubscription();
+      if (sub) await sub.unsubscribe();
+    }
+  }
+  if (!scope.aborted) saveAlerts({enabled:false,device:null});
+}
+async function checkDevice() {
+  if (!canPush()) return;
+  const {signal} = session;
+  try {
+    const manager = await registration();
+    const sub = await manager.getSubscription();
+    if (signal.aborted) return;
+    // The browser has one subscription per service worker scope. Changing the
+    // local account must not leave the previous account's feed on screen.
+    if (sub && !state.prefs.alerts?.device) await sub.unsubscribe();
+    else if (!sub && state.prefs.alerts?.device) {
+      saveAlerts({device:null});
+      if (state.section === 'alerts') render();
+    } else if (sub && state.prefs.alerts?.device && permitted() && byId('view')) syncAlerts();
+  } catch { /* Local notifications remain available without a service worker. */ }
+}
+function alertsView({root, signal}) {
+  const cfg = state.prefs.alerts || {}, opts = [{motion:'Движение'}, {offline:'Нет связи',stalled:'Кадр застыл'},
+    {online:'Связь восстановлена'}, {storage:'Ошибка записи',auth:'Отказ в доступе'}];
+  const set = patch => { saveAlerts(patch); syncAlerts(); };
+  const cams = new Set(cfg.cameras ?? state.cameras.map(x => x.id));
+  const types = new Set(cfg.types ?? opts.flatMap(x => Object.keys(x)));
+  const start = input('time', {value:cfg.start || '', 'aria-label':'Начало тихих часов'});
+  const end = input('time', {value:cfg.end || '', 'aria-label':'Конец тихих часов'});
+  function saveQuiet() { set({start:start.value, end:end.value}); }
+  start.onchange = end.onchange = saveQuiet;
+  const enabled = permitted() && cfg.enabled;
+  const warning = el('p', {class:'warning', role:'status'});
+  const activate = btn(enabled || cfg.device ? 'Отключить оповещения' : 'Включить оповещения', async () => {
+    activate.disabled = true;
+    try {
+      if (enabled || cfg.device) await disableAlerts();
+      else {
+        if ((await Notification.requestPermission()) !== 'granted') {
+          warning.textContent = 'Разрешите уведомления в настройках браузера.';
+          return;
+        }
+        if (signal.aborted) return;
+        saveAlerts({enabled:true});
+      }
+      if (!signal.aborted) render();
+    } catch { warning.textContent = 'Не удалось изменить настройку. Попробуйте ещё раз.'; }
+    finally { activate.disabled = false; }
+  }, 'alerts', enabled ? '' : 'primary');
+  activate.disabled = !canNotify() && !cfg.device;
+  if (!canNotify()) warning.textContent = 'Для оповещений нужен браузер с поддержкой уведомлений и HTTPS.';
+  const background = btn('Включить в фоне', async () => {
+    background.disabled = true;
+    try {
+      await subscribe(true);
+      if (!signal.aborted) render();
+    } catch {
+      warning.textContent = 'Фоновая доставка недоступна. Уведомления в открытой вкладке продолжают работать.';
+    } finally { background.disabled = false; }
+  });
+  const test = btn('Проверить', async () => {
+    try {
+      if (cfg.device) {
+        await post('push',{action:'test',id:state.prefs.alerts.device});
+        toast('Запрос на проверку отправлен');
+      } else await notify('OpenNVR', {body:'Проверка уведомлений'});
+    } catch (e) {
+      if (e.status === 404 && !signal.aborted) {
+        try {
+          await subscribe(false);
+          if (!signal.aborted) toast('Подписка обновлена. Повторите проверку.');
+          return;
+        } catch { if (!signal.aborted) { saveAlerts({device:null}); render(); } }
+      }
+      toast('Не удалось показать уведомление');
+    }
+  });
+  const choices = opts.map(option => {
+    const keys = Object.keys(option);
+    return check(Object.values(option).join(' / '), types.has(keys[0]), e => {
+      for (const k of keys) {
+        if (e.target.checked) types.add(k);
+        else types.delete(k);
+      }
+      set({types:[...types]});
+    });
+  });
+  const settings = el('section', {class:'card stack'},
+    el('h2', {}, 'На этом устройстве'),
+    el('p', {}, cfg.device ? 'Включена фоновая доставка через службу браузера. Настройка сохраняется после выхода из аккаунта.'
+      : 'Оповещения приходят, пока панель открыта и видна.'),
+    enabled && !cfg.device && canPush() && el('small',{},'Для фоновой доставки нужен интернет. Служба браузера получает зашифрованные уведомления без фотографий.'),
+    el('div', {class:'row wrap'}, activate, enabled && !cfg.device && canPush() && background, enabled && test), warning,
+    el('fieldset', {}, el('legend', {}, 'Типы событий'), choices),
+    el('fieldset', {}, el('legend', {}, 'Камеры'), ordered().map(c => check(c.name, cams.has(c.id), e => {
+      if (e.target.checked) cams.add(c.id);
+      else cams.delete(c.id);
+      set({cameras:[...cams]});
+    }))),
+    el('div', {class:'pair'}, field('Тишина с', start), field('до', end)),
+    el('small', {}, 'Часовой пояс ' + zone + '. Оставьте время пустым, чтобы получать уведомления круглосуточно.'));
+  const feed = el('div', {});
+  root.append(el('div', {class:'columns'}, el('section', {class:'card'}, el('h2', {}, 'Последние события'), feed), settings));
+  function alerts(events) {
+    const rows = events.filter(e => !state.camera || e.camera === state.camera)
+      .sort((a,b) => b.start - a.start).slice(0,30)
+      .map(e => btn(el('span', {}, eventNames[e.kind] || 'Событие', el('small', {}, stamp(e.start))),
+        () => navigate('events',e.camera,e.start), 'events', 'list-row'));
+    feed.replaceChildren(...(rows.length ? rows : [el('p',{},'Новых уведомлений нет')]));
+  }
+  if (latest) alerts(latest);
+  else feed.append(el('p', {}, 'Загрузка…'));
+  return {alerts, alertsFailed() { feed.replaceChildren(el('p',{class:'error'},'Не удалось загрузить уведомления')); }};
+}
+
+let latest, lastPoll;
+async function pollAlerts(signal) {
+  const cfg = state.prefs.alerts || {};
+  if (state.section !== 'alerts' && (cfg.device || !cfg.enabled || !permitted())) return;
+  let events;
+  try { events = await request('notifications', {signal}); }
+  catch {
+    if (!signal.aborted) view?.alertsFailed?.();
+    return;
+  }
+  if (signal.aborted) return;
+  const prior = latest, now = Date.now(), gap = now - lastPoll;
+  latest = events;
+  lastPoll = now;
+  view?.alerts?.(events);
+  const hm = time(now).slice(0,5);
+  const {start, end} = cfg;
+  if (!prior || cfg.device || !cfg.enabled || !permitted() || document.hidden ||
+      (start && end && (start < end ? hm >= start && hm < end : start !== end && (hm >= start || hm < end)))) return;
+  const fresh = [];
+  for (const e of events) {
+    if (cfg.cameras && !cfg.cameras.includes(e.camera)) continue;
+    const old = prior.find(p => p.id === e.id);
+    const restored = old && !old.end && e.end && ['offline','stalled'].includes(e.kind);
+    const kind = restored ? 'online' : e.kind;
+    if ((old && !restored) || (cfg.types ? !cfg.types.includes(kind) : !defaultTypes.includes(kind))) continue;
+    fresh.push({...e, kind, start:restored ? e.end : e.start});
+  }
+  if (!fresh.length) return;
+  try {
+    if (gap > 30000 || fresh.length > 3 || fresh.some(e => now - e.start > 30000)) {
+      await notify('OpenNVR', {body:'Новых событий в журнале — ' + fresh.length, tag:'opennvr-summary'});
+    } else {
+      for (const e of fresh) {
+        await notify('OpenNVR', {body:eventNames[e.kind], tag:'opennvr-' + e.camera + e.kind, data:{camera:e.camera,start:e.start}});
+      }
+    }
+  } catch { toast('Браузер не смог показать уведомление'); }
+}
+let inFlight, timer;
+function refresh() {
+  if (!state.user || document.hidden) return;
+  if (inFlight) return inFlight;
+  const signal = session.signal;
+  clearTimeout(timer);
+  inFlight = (async () => {
+    try {
+      const cameras = await request('cameras', {signal});
+      if (signal.aborted) return;
+      const wasOffline = state.offline;
+      online(false);
+      const signature = list => JSON.stringify(list.map(c => [c.id,c.name,c.mode]));
+      const changed = signature(cameras) !== signature(state.cameras);
+      state.cameras = cameras;
+      if (!current()) state.camera = cameras.find(c => c.id === state.prefs.current)?.id || ordered()[0]?.id || null;
+      if (!byId('view')) { shell(); followLink(); }
+      else if (changed) {
+        syncAlerts();
+        updateCameraSelect();
+        navigate(state.section, state.camera, state.at);
+      } else if (wasOffline && state.section !== 'system') render();
+      view?.update?.();
+      await pollAlerts(signal);
+    } catch {
+      if (signal.aborted) return;
+      if (!byId('view')) app.replaceChildren(empty('Сервер недоступен', 'Подключение возобновится автоматически.',btn('Повторить', refresh)));
+      online(true);
+      view?.update?.();
+    } finally {
+      if (!signal.aborted) {
+        inFlight = null;
+        if (!document.hidden) timer = setTimeout(refresh, 5000);
+      }
+    }
+  })();
+  return inFlight;
+}
+async function start(auth) {
+  if (!auth.user) { login(auth.setup); return; }
+  clearSession();
+  session = new AbortController();
+  inFlight = latest = null;
+  clearTimeout(timer);
+  const {signal} = session;
+  signal.addEventListener('abort', () => clearTimeout(timer), {once:true});
+  state.user = auth.user;
+  state.csrf = auth.csrf;
+  try { state.prefs = JSON.parse(localStorage.getItem(preferenceKey())) || {}; }
+  catch { state.prefs = {}; }
+  try { setZone(state.prefs.zone); }
+  catch { setZone(); }
+  window.addEventListener('online', refresh, {signal});
+  window.addEventListener('offline', () => { online(true); view?.update?.(); }, {signal});
+  window.addEventListener('hashchange', followLink, {signal});
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(timer);
+    else refresh();
+  }, {signal});
+  app.append(empty('Загрузка камер…'));
+  await refresh();
+  if (!signal.aborted) checkDevice();
+}
+async function boot() {
+  window.removeEventListener('online', boot);
+  try { await start(await request('session')); }
+  catch {
+    app.replaceChildren(empty('Сервер недоступен', 'Проверьте подключение к сети.', btn('Повторить', boot, 'refresh'), 'gap'));
+    window.addEventListener('online', boot, {once:true});
+  }
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+boot();

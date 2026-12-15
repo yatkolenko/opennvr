@@ -1,0 +1,15 @@
+{
+  "name": "OpenNVR",
+  "short_name": "OpenNVR",
+  "description": "Просмотр камер и локального видеоархива",
+  "lang": "ru",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0c1015",
+  "theme_color": "#0c1015",
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
