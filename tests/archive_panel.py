@@ -33,9 +33,10 @@ def seed(context, root):
     settings = dict(mode="continuous", zones=[], sensitivity=90, pre=5,
                     post=2, priority=5, days=0, url=f"rtsp://127.0.0.1:{port}/stream")
     ids = [call("cameras", dict(settings, name=f"Counter {i}", paused=i > 0))["id"]
-           for i in range(4)]
+           for i in range(10)]
     wait(lambda: call("cameras")[0]["recording"], 30)
-    time.sleep(2.5)
+    # Allow several real seek-and-decode cycles even at 30x.
+    time.sleep(10)
     call("cameras", dict(settings, id=ids[0], name="Counter 0", paused=True))
     service.stop()
     archive = path / "archive"
@@ -45,13 +46,17 @@ def seed(context, root):
     base = int(noon.timestamp()*1000)
     with sqlite3.connect(path / "index.sqlite") as db:
         duration, = db.execute("SELECT end-start FROM clips").fetchone()
-        assert 3000 < duration < 30000
+        assert 9000 < duration < 30000
         for kind in ("restart", "stalled", "motion"):
             db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
                        (ids[0], base+500, base+(1500 if kind == "motion" else 500), kind))
-    # Camera 0 skips the middle clip. Camera 1 covers it. Both have a gap
-    # before the last clip. Camera 2 starts later. Camera 3 is empty.
-    for cam, offsets in zip(ids, ((0, 2, 4), (0, 1, 2, 4), (1,), ())):
+        db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
+                   (ids[0], base+duration*2, base+duration*3, "detector_fallback"))
+    # Camera 0 lacks the middle clip. Camera 1 covers it. Both have a gap
+    # before the last clip. Camera 2 starts later. Cameras 3–8 are empty.
+    # Camera 9 is alone on the second page of the ten-camera selection.
+    for index, offsets in {0: (0, 2, 4), 1: (0, 1, 2, 4), 2: (1,), 9: (0, 2)}.items():
+        cam = ids[index]
         for offset in offsets:
             shutil.copyfile(original, archive / f"{cam}_{base+duration*offset}_{uuid4().hex}.mp4")
     service.start()
@@ -66,13 +71,15 @@ def exercise(browser, service, ids, base, duration, day):
         page = context.new_page()
         errors, snapshots = [], []
         page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: errors.append(m.text) if
+                m.type == "error" and "playbackrate" in m.text.lower() else None)
         page.on("response", lambda r: snapshots.append(r.status) if "/snapshot?at=" in r.url else None)
         page.set_default_timeout(10000)
         page.goto(f"{service.origin}/#archive?day={day}&camera={ids[0]}")
 
-        def check(expr):
+        def check(expr, timeout=12):
             # The panel CSP intentionally disallows eval in wait_for_function.
-            until = time.monotonic()+12
+            until = time.monotonic()+timeout
             while not page.evaluate(expr):
                 assert time.monotonic() < until, expr
                 page.wait_for_timeout(70)
@@ -81,8 +88,11 @@ def exercise(browser, service, ids, base, duration, day):
             page.set_viewport_size(dict(width=width, height=height))
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert page.evaluate("""[...document.querySelectorAll(
-              '.transport-bar button,.scale-tools button,.archive-bar .square'
-            )].every(b => b.hidden || (b.clientWidth >= 44 && b.clientHeight >= 44))""")
+              '.transport-bar button,.transport-bar select,.scale-tools button,.archive-bar .square'
+            )].every(b => {
+                const r = b.getBoundingClientRect();
+                return b.closest('[hidden]') || (r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth);
+            })"""), width
 
         def action(label):
             page.get_by_role("button", name=label, exact=True).click()
@@ -95,8 +105,108 @@ def exercise(browser, service, ids, base, duration, day):
               s.value=v; s.dispatchEvent(new Event('input'));
             }""", at-(base-43200000))
 
+        def high_speed(rate):
+            speed.select_option(str(rate))
+            seek(base+100)
+            check("""[...document.querySelectorAll('video')].every(v =>
+              !v.hidden && !v.seeking && v.readyState >= 2 && v.currentTime < .3)""")
+            # Inspect decoded frames during playback, before pause forces a
+            # final seek. A moving UTC label alone cannot pass this check.
+            elapsed, moved, frame = page.evaluate("""limit => new Promise(resolve => {
+              const video = document.querySelector('video');
+              const play = document.querySelector('.transport-bar .transport');
+              const now = () => +document.querySelector('.archive-time').dataset.time;
+              const initial = now(), start = performance.now();
+              let frame = 0;
+              const timer = setInterval(() => {
+                const elapsed = performance.now()-start, moved = now()-initial;
+                if (!video.hidden && !video.seeking && video.readyState >= 2)
+                  frame = Math.max(frame, video.currentTime);
+                if (moved < limit && elapsed < 2500) return;
+                clearInterval(timer);
+                play.click();
+                resolve([elapsed, moved, frame]);
+              }, 10);
+              play.click();
+            })""", duration*0.7)
+            assert .55*rate <= moved/elapsed <= rate*1.25, (rate, moved, elapsed)
+            assert frame > 1, (rate, frame)
+            offset = (clock()-base)/1000
+            check(f"""[...document.querySelectorAll('video')].every(v => v.paused &&
+              !v.hidden && !v.seeking && Math.abs(v.currentTime-{offset}) < .25)""")
+            assert not errors, errors
+
+        def cross_gap(end):
+            seek(end-250)
+            action("Воспроизвести")
+            check(f"+document.querySelector('.archive-time').dataset.time > {end+100}", 4)
+            assert end < clock() < end+duration
+
         page.wait_for_selector(".archive-time")
         assert clock() == base+duration*4
+        skip = page.get_by_role("button", name="Пропускать паузы", exact=True)
+        speed = page.get_by_label("Скорость", exact=True)
+        assert skip.get_attribute("aria-pressed") == "false" and speed.input_value() == "1"
+        for size in [(390, 844), (844, 390), (320, 640)]:
+            layout(*size)
+        skip.tap()
+        assert skip.get_attribute("aria-pressed") == "true"
+        skip.tap()
+        assert skip.get_attribute("aria-pressed") == "false"
+        layout(1360, 820)
+        for rate in (16, 20, 30):
+            high_speed(rate)
+        speed.select_option("1")
+        # Simulate a browser that rejects even 16x, regardless of the native
+        # limits of the installed Chrome version. Keep MP4 decoding intact.
+        page.evaluate("""() => {
+          const proto = HTMLMediaElement.prototype;
+          const property = Object.getOwnPropertyDescriptor(proto,'playbackRate');
+          window.restoreRate = () => Object.defineProperty(proto,'playbackRate',property);
+          Object.defineProperty(proto,'playbackRate',{...property, set(value) {
+            if (value > 10) {
+              window.rateRejected = true;
+              throw new DOMException('Rate limit','NotSupportedError');
+            }
+            property.set.call(this,value);
+          }});
+        }""")
+        high_speed(16)
+        assert page.evaluate("window.rateRejected")
+        page.evaluate("() => { window.restoreRate(); }")
+        speed.select_option("1")
+
+        # Toggling while paused must not change a precise time selection.
+        # Starting playback with skip on can jump to the first recording.
+        seek(base-10000)
+        skip.click()
+        assert clock() == base-10000
+        action("Воспроизвести")
+        check(f"+document.querySelector('.archive-time').dataset.time >= {base}", 3)
+        action("Пауза")
+        assert base <= clock() < base+duration
+        skip.click()
+
+        # At normal speed the first gap consumes real time. Switching skip
+        # on while playing the gap should take effect immediately.
+        cross_gap(base+duration)
+        assert "Нет записи" in page.locator(".archive-tile").inner_text()
+        skip.click()
+        check(f"+document.querySelector('.archive-time').dataset.time >= {base+2*duration}", 3)
+        action("Пауза")
+        assert base+2*duration <= clock() < base+3*duration
+        assert "Переход" in page.locator(".transition").inner_text()
+        seek(base+duration+300)
+        assert clock() == base+2*duration
+        seek(base+duration-250)
+        action("Воспроизвести")
+        check(f"+document.querySelector('.archive-time').dataset.time >= {base+2*duration}", 3)
+        action("Пауза")
+        seek(base+5*duration-300)
+        action("Воспроизвести")
+        check(f"+document.querySelector('.archive-time').dataset.time === {base+5*duration-1}", 4)
+        assert page.get_by_role("button", name="Воспроизвести", exact=True).is_visible()
+
         page.locator(".clips .list-row").last.click()
         check("document.querySelector('video').currentTime > .1")
         action("Пауза")
@@ -105,17 +215,34 @@ def exercise(browser, service, ids, base, duration, day):
         protected = page.locator("a[download]").get_attribute("href")
         at = clock()
         action("Все камеры")
-        page.wait_for_selector(".archive-grid.all, .archive-grid.four")
+        check("document.querySelectorAll('.archive-tile').length === 9")
+        action("Следующие камеры")
+        check("document.querySelectorAll('.archive-tile').length === 1")
+        assert skip.count() == 0 and clock() == at
+        seek(base+duration+300)
+        assert clock() == base+duration+300
+        seek(at)
+        action("Предыдущие камеры")
+        check("document.querySelectorAll('.archive-tile').length === 9")
+        action("Четыре камеры")
+        page.wait_for_selector(".archive-grid.four")
+        assert skip.count() == 0
         assert page.locator(".archive-tile").count() == 4 and clock() == at
         assert page.locator(".lane-names button").count() == 4
         legend = page.locator(".archive-chart .legend").inner_text()
-        assert all(text in legend for text in ("Перезапуск", "Движение", "Нет потока"))
+        assert all(text in legend for text in ("Перезапуск", "Движение", "Нет потока", "Сбой анализа"))
+        tags = page.get_by_label("Метки", exact=True)
+        tags.select_option("detector_fallback")
+        marked = page.locator(".clips .list-row")
+        assert marked.count() == 1 and "Запись при сбое анализа" in marked.inner_text()
+        tags.select_option("motion")
+        assert marked.count() == 1 and "Движение" in marked.inner_text()
+        tags.select_option("all")
         for size in [(320, 640), (390, 844), (844, 390), (1360, 820)]:
             layout(*size)
 
-        # The focused camera is missing. Other cameras must show the exact
-        # requested UTC instant even with automatic gap skipping enabled.
-        page.get_by_label("Пропускать паузы").check()
+        # The saved single-camera preference must never move a multi-camera
+        # cursor, even when every selected camera has a gap.
         seek(base+duration+800)
         tiles = page.locator(".archive-tile")
         assert "Нет записи" in tiles.nth(0).inner_text()
@@ -138,11 +265,10 @@ def exercise(browser, service, ids, base, duration, day):
         action("Пауза")
         times = page.locator("video").evaluate_all("vs => vs.slice(0,2).map(v => v.currentTime)")
         assert abs(times[0]-times[1]) < .35
+        cross_gap(base+3*duration)
+        action("Пауза")
         seek(base+3*duration+500)
-        assert clock() == base+4*duration
-        assert "Переход" in page.locator(".transition").inner_text()
-        page.get_by_label("Пропускать паузы").uncheck()
-        seek(base+3*duration+500)
+        assert clock() == base+3*duration+500
         assert all("Нет записи" in tiles.nth(i).inner_text() for i in range(4))
         seek(base+500)
         check("document.querySelector('video').readyState >= 2")
@@ -153,6 +279,7 @@ def exercise(browser, service, ids, base, duration, day):
         page.locator(".archive-checks input").nth(3).uncheck()
         action("Применить")
         check("document.querySelectorAll('.archive-tile').length === 2")
+        assert skip.count() == 0
         assert clock() == base+500
         page.select_option('[aria-label="Скорость"]', "5")
         check("[...document.querySelectorAll('video')].every(v => v.playbackRate===5)")
@@ -186,6 +313,10 @@ def exercise(browser, service, ids, base, duration, day):
         mouse.up()
         assert clock() == base+500
         assert page.locator(".scrub").input_value() != before
+        action("К курсору")
+        check("""[...document.querySelectorAll('.scrub')].every(
+          s => Math.abs(+s.value-(+s.max+1)/2) < 2)""")
+        assert clock() == base+500
         track = page.locator(".track-box")
         track.hover()
         mouse.down()
@@ -237,7 +368,7 @@ def main():
                 exercise(browser, *args)
             finally:
                 browser.close()
-    print("Synchronized playback, gaps, zoom, touch, clip protection and snapshot fallback passed")
+    print("Playback up to 30x, rate fallback, single and multi-camera gaps, zoom, touch, protection and previews passed")
 
 
 if __name__ == "__main__":

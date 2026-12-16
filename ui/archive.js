@@ -39,6 +39,7 @@ function list(ctx) {
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const marks = {
   file:['Запись','#43cab1'], motion:['Движение','#f5ba66'],
+  detector_fallback:['Сбой анализа','#ff9370'],
   offline:['Нет потока','#ae8bed'], storage:['Ошибка записи','#f5809c'],
   restart:['Перезапуск','#72baff'], clock:['Изменение времени','#dae0e5'],
 };
@@ -77,8 +78,9 @@ function timeline(ctx, tracks, [start,end], seek, focus, span) {
   const more = action('add','Увеличить масштаб', () => scale(duration/2,instant,.5,true));
   const earlier = action('prev','Раньше', () => pan(-duration/2));
   const later = action('next','Позже', () => pan(duration/2));
-  const center = action('focus','К курсору воспроизведения', () => scale(duration,instant,.5,true));
-  const controls = el('div',{class:'row tight scale-tools'}, earlier,less,zoom,more,later,center);
+  const center = ctx.btn('К курсору', () => scale(duration,instant,.5,true),null,'center-cursor');
+  center.title = 'Показать место воспроизведения на шкале';
+  const controls = el('div',{class:'row tight scale-tools'}, earlier,less,zoom,more,later);
   const used = new Set(['file']);
   tracks.forEach(t => t.events.forEach(e => used.add(markKind(e.kind))));
   const legend = el('div',{class:'row wrap legend'}, Object.entries(marks).filter(([id]) => used.has(id))
@@ -148,7 +150,8 @@ function timeline(ctx, tracks, [start,end], seek, focus, span) {
       for (const file of track.files) bar(file,top+13,17,'file');
       for (const e of track.events) {
         const kind = markKind(e.kind);
-        const y = kind === 'motion' ? 4 : ['restart','clock'].includes(kind) ? 36 : 31;
+        const y = kind === 'motion' ? 4 : kind === 'detector_fallback' ? 24 :
+          ['restart','clock'].includes(kind) ? 36 : 31;
         bar(e,top+y,kind === 'motion' ? 7 : 5,kind);
       }
     });
@@ -257,7 +260,7 @@ function timeline(ctx, tracks, [start,end], seek, focus, span) {
     cancelAnimationFrame(animation);
   }, {once:true});
   setWindow(start,duration);
-  return {node, move, span:() => duration, select(id) {
+  return {node, center, move, span:() => duration, select(id) {
     labels.forEach((label,i) => label.setAttribute('aria-pressed',String(tracks[i].camera.id === id)));
   }};
 }
@@ -346,6 +349,7 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
   const node = ctx.btn([frame,multiple && title], () => select(camera.id), null, 'archive-tile');
   node.setAttribute('aria-label',camera.name);
   let clip, snapshot = false, error = false, target = 0, pending, lastOffset, rate;
+  let stepping = false, nextStep = 0, manualOpen, previewReady;
   function clearImage() {
     queue.cancel(camera.id);
     lastOffset = null;
@@ -358,6 +362,8 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     video.hidden = true;
     clip = pending = null;
     snapshot = error = false;
+    rate = null;
+    stepping = false;
   }
   function shot(force) {
     const offset = Math.floor(target - clip.start);
@@ -366,6 +372,7 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     lastOffset = offset;
     if (image.hidden) message.textContent = 'Загрузка кадра…';
     queue.add(camera.id,{file:clip,offset,done(bitmap,actual) {
+      previewReady = true;
       if (!bitmap) {
         image.hidden = badge.hidden = true;
         message.textContent = 'Кадр недоступен';
@@ -380,12 +387,34 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     }});
   }
   function position() {
-    if (clip && !snapshot && !error) video.currentTime = (target-clip.start)/1000;
+    if (!clip || snapshot || error) return;
+    video.currentTime = (target-clip.start)/1000;
+    nextStep = performance.now() + (multiple ? 320 : 125);
   }
   function reveal() {
     if (!clip || snapshot || error || video.seeking || video.readyState < 2) return;
     video.hidden = false;
     message.textContent = '';
+    if (stepping) {
+      badge.hidden = false;
+      badge.textContent = 'Кадр · '+ctx.time(clip.start + video.currentTime*1000);
+    }
+  }
+  // Browsers may reject a rate, silently clamp it, or reject play() later.
+  // Keep the UTC clock at the requested speed and sample the local MP4
+  // without queueing seeks or asking the NAS to transcode the stream.
+  function setRate(speed) {
+    rate = speed;
+    badge.hidden = true;
+    try {
+      video.defaultPlaybackRate = speed;
+      video.playbackRate = speed;
+      stepping = video.playbackRate !== speed;
+    } catch { stepping = true; }
+    if (stepping) {
+      video.pause();
+      nextStep = 0;
+    }
   }
   video.onloadedmetadata = position;
   video.onseeked = video.oncanplay = reveal;
@@ -400,7 +429,7 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     }
     snapshot = true;
     release(video);
-    fallback(camera.id);
+    if (manualOpen) fallback();
     shot(true);
   };
   function sync(file,instant,playing,speed,force) {
@@ -414,24 +443,32 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     if (file !== clip) {
       stop();
       clip = file;
+      manualOpen = force;
+      previewReady = false;
       message.textContent = 'Загрузка…';
       media.open(video,videoUrl(file.id));
-      video.defaultPlaybackRate = speed;
-      rate = null;
+      setRate(speed);
     }
     if (snapshot) { shot(force); return; }
     if (error || !video.hasAttribute('src')) return;
-    if (rate !== speed) video.playbackRate = rate = speed;
-    if (video.readyState >= 1 && (force || (!video.seeking && Math.abs(video.currentTime-(target-clip.start)/1000) > .25))) {
-      video.hidden = true;
+    if (rate !== speed) setRate(speed);
+    const drift = Math.abs(video.currentTime-(target-clip.start)/1000);
+    const correct = stepping ? playing && performance.now() >= nextStep : drift > Math.max(.25,speed*.08);
+    if (video.readyState >= 1 && (force || (!video.seeking && correct))) {
+      if (force || !stepping) video.hidden = true;
       position();
     }
-    if (!playing) video.pause();
-    else if (video.paused && !pending && !video.ended) {
+    if (!playing || stepping) {
+      if (!video.paused) video.pause();
+    } else if (video.paused && !pending && !video.ended) {
       const result = pending = video.play();
       result.catch(e => {
         if (result !== pending || signal.aborted || e.name === 'AbortError' || snapshot) return;
-        if (e.name === 'NotAllowedError') {
+        if (e.name === 'NotSupportedError' && rate === speed && speed > 1) {
+          stepping = true;
+          video.pause();
+          nextStep = 0;
+        } else if (e.name === 'NotAllowedError') {
           error = true;
           message.textContent = 'Браузер заблокировал видео';
         }
@@ -439,8 +476,13 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
     }
   }
   signal.addEventListener('abort',stop,{once:true});
-  return {node, sync, stop, snapshot:() => snapshot,
-    ready:() => !clip || snapshot || error || video.readyState >= 2};
+  // Give even a short clip a chance to show its first frame at high rates.
+  // Later stepped seeks should not stop the playback clock.
+  function ready() {
+    if (snapshot) return previewReady;
+    return !clip || error || video.readyState >= 2 || (stepping && !video.hidden);
+  }
+  return {node, sync, stop, snapshot:() => snapshot, ready};
 }
 
 // Binary search avoids scanning thousands of segments on each clock tick.
@@ -464,7 +506,7 @@ function clipList(ctx, choose) {
     el('div',{class:'row wrap between'},title,filter),clips.node,
     btn('События', () => ctx.navigate('events'), 'events'));
   let current, track, selected;
-  const motion = new Set();
+  const tags = {motion:new Set(), detector_fallback:new Set()};
   function mark(file) {
     current = file;
     selected?.removeAttribute('aria-current');
@@ -474,15 +516,17 @@ function clipList(ctx, choose) {
   function show() {
     const value = filter.value;
     const filters = {all:'Все записи'};
-    if (motion.size) filters.motion = 'Движение';
+    for (const [kind,files] of Object.entries(tags)) if (files.size) filters[kind] = marks[kind][0];
     if (track.files.some(f => f.protected)) filters.saved = 'Защищённые';
     filter.replaceChildren(...Object.entries(filters).map(([v,name]) => el('option',{value:v},name)));
     filter.value = filters[value] ? value : 'all';
-    const visible = track.files.filter(f => filter.value === 'all' || (filter.value === 'saved' ? f.protected : motion.has(f)));
+    const visible = track.files.filter(f => filter.value === 'all' ||
+      (filter.value === 'saved' ? f.protected : tags[filter.value].has(f)));
     clips.display(visible.reverse(), f => {
       const row = btn(el('span',{},rangeLabel(ctx,f),
         el('small',{}, Math.max(1,Math.round((f.end-f.start)/1000)) + ' с',
-          motion.has(f) && ' · Движение', f.protected && ' · Защищён')),
+          tags.motion.has(f) && ' · Движение',
+          tags.detector_fallback.has(f) && ' · Запись при сбое анализа', f.protected && ' · Защищён')),
         () => choose(f), 'timeline', 'list-row');
       row.dataset.clip = f.id;
       if (current === f) {
@@ -497,12 +541,14 @@ function clipList(ctx, choose) {
     track = t;
     title.textContent = multiple ? t.camera.name : 'Ролики';
     filter.value = 'all';
-    motion.clear();
-    const events = t.events.filter(e => e.kind === 'motion').sort((a,b) => a.start-b.start);
-    let i = 0;
-    for (const f of t.files) {
-      while (i < events.length && (events[i].end ?? Infinity) <= f.start) i++;
-      if (events[i]?.start < f.end) motion.add(f);
+    for (const [kind,files] of Object.entries(tags)) {
+      files.clear();
+      const events = t.events.filter(e => e.kind === kind).sort((a,b) => a.start-b.start);
+      let i = 0;
+      for (const f of t.files) {
+        while (i < events.length && (events[i].end ?? Infinity) <= f.start) i++;
+        if (events[i]?.start < f.end) files.add(f);
+      }
     }
     if (!signal.aborted) show();
   }
@@ -525,7 +571,7 @@ function instants(ctx,[start,end],value) {
   return [...matches].sort((a,b) => a-b);
 }
 
-function library(ctx, tracks, bounds, previous, reload) {
+function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   const {el, action, signal, state, time, preference} = ctx;
   const [start,end] = bounds;
   const multiple = tracks.length > 1;
@@ -540,12 +586,20 @@ function library(ctx, tracks, bounds, previous, reload) {
   const prev = action('prev','Предыдущий ролик',() => open(before));
   const next = action('next','Следующий ролик',() => open(after));
   const chart = timeline(ctx,tracks,bounds,at => seek(at,playing), focus,previous?.span);
-  const speeds = {1:'1×',2:'2×',5:'5×',10:'10×'};
+  const speeds = {1:'1×',2:'2×',5:'5×',10:'10×',16:'16×',20:'20×',30:'30×'};
   const speed = ctx.select('Скорость',speeds,speeds[state.prefs.speed] ? state.prefs.speed : 1, () => {
     preference('speed',+speed.value);
     paint();
   });
-  const skip = ctx.check('Пропускать паузы',state.prefs.skip, e => preference('skip',e.target.checked));
+  // A last page with a single visible tile still belongs to the grid.
+  const skipping = () => singleSelection && state.prefs.skip === true;
+  const skip = ctx.btn('Пропускать паузы', () => {
+    preference('skip',!skipping());
+    skip.setAttribute('aria-pressed',String(skipping()));
+    if (playing && skipping() && !current) toggle(true);
+  },null,'archive-skip');
+  skip.title = 'Переходить к следующему ролику без ожидания, сохраняя запись до и после движения';
+  skip.setAttribute('aria-pressed',String(skipping()));
   const protect = ctx.btn('',toggleProtection);
   const download = el('a',{class:'button square',download:true,'aria-label':'Скачать ролик',title:'Скачать'},ctx.icon('download'));
   const clips = clipList(ctx,open);
@@ -577,10 +631,10 @@ function library(ctx, tracks, bounds, previous, reload) {
   const videos = el('div',{class:'archive-videos'},grid,
     el('div',{class:'player-controls transport-bar'},
       el('div',{class:'row tight'},prev,play,next,clock),
-      el('div',{class:'row tight'},speed,full)),
+      el('div',{class:'row tight transport-mode'},speed,singleSelection && skip,full)),
     !multiple && scrub, review);
   const controls = el('div',{class:'archive-navigation'},chart.node,
-    el('div',{class:'row wrap between playback-options'},skip,ctx.btn('Обновить',reload,'refresh')),
+    el('div',{class:'row wrap between playback-options'},chart.center,ctx.btn('Обновить',reload,'refresh')),
     el('div',{class:'row wrap between legend'},
       el('div',{class:'grow'},range,notice),
       el('div',{class:'row tight'},download,state.user.admin && protect)));
@@ -695,24 +749,21 @@ function library(ctx, tracks, bounds, previous, reload) {
   function seek(at,resume,allowSkip=true) {
     notice.textContent = '';
     instant = clamp(Math.round(at),start,end-1);
-    advance(allowSkip);
+    if (allowSkip) advance(instant);
     if (instant > last || !available.length) resume = false;
     toggle(resume,true);
   }
-  // Skip only an interval empty on every displayed camera. A missing
-  // recording on the active tile must never move any other camera in time.
-  function advance(allowSkip) {
-    if (!allowSkip || !state.prefs.skip || tracks.some(t => t.failed)) return;
-    let following = Infinity;
-    for (const t of tracks) {
-      const {file,next} = locate(t.files,instant);
-      if (file) return;
-      if (next) following = Math.min(following,next.start);
+  function advance(to) {
+    // Test the boundary of the current file before advancing. At 30× one
+    // clock tick can cross both a gap and an entire short recording.
+    if (skipping()) {
+      const {file,next} = locate(active.files,instant);
+      if (next && (!file || (to >= file.end && next.start >= file.end))) {
+        to = next.start;
+        if (!file || next.start > file.end) notice.textContent = 'Переход к '+time(to);
+      }
     }
-    if (following < end) {
-      instant = following;
-      notice.textContent = 'Переход к '+time(instant);
-    }
+    instant = to;
   }
   function toggle(value,force=false) {
     clearTimeout(timer);
@@ -723,6 +774,7 @@ function library(ctx, tracks, bounds, previous, reload) {
       notice.textContent = 'Переход к '+time(instant);
       force = true;
     }
+    if (playing) advance(instant);
     const label = playing ? 'Пауза' : 'Воспроизвести';
     play.title = label;
     play.setAttribute('aria-label',label);
@@ -741,13 +793,12 @@ function library(ctx, tracks, bounds, previous, reload) {
     const now = performance.now();
     const present = tracks.filter(t => t.file);
     if (!present.length || present.some(t => t.player.ready())) {
-      instant += Math.round((now-tickAt)*Number(speed.value));
+      advance(instant+Math.round((now-tickAt)*Number(speed.value)));
       if (instant >= last) {
         instant = last;
         toggle(false,true);
         return;
       }
-      advance(true);
       paint();
     }
     tickAt = now;
@@ -871,7 +922,7 @@ export function archiveView(ctx) {
       body.replaceChildren(ctx.empty('Не удалось загрузить архив',null,btn('Повторить',load,'refresh'),'gap'));
       return;
     }
-    libraryView = library({...ctx,signal:local},tracks,bounds,position,load);
+    libraryView = library({...ctx,signal:local},tracks,bounds,position,load,selected.length === 1);
     body.replaceChildren(libraryView.node);
     if (libraryView.warning) body.prepend(libraryView.warning);
   }
