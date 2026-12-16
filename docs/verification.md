@@ -23,6 +23,14 @@ The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture
 | Notifications | Tests with synthetic keys covered encryption, signing, filters, permissions, quiet hours and summaries of stale events. A browser test with a mock service verified that users could subscribe and unsubscribe. The tests did not measure external delivery. |
 | Installation | Tests in isolated directories checked the contents of the SPK, handling of a missing volume and automatic restart after the child process exited. They also verified that a second instance could not start, the service shut down and data survived a simulated version change. |
 
+## Account and archive checks
+
+The account tests use temporary data and separate browser sessions. They cover ownership transfer, conflicting edits, password changes, session revocation and concurrent attempts to remove the last owner. The service uses the existing role column. It keeps edit tokens in memory, so a form opened before a restart needs to reload the account list.
+
+The archive test records a synthetic counter, reuses its MP4 files at controlled times and exercises the embedded dashboard in Chrome. It covers shared seeking, playback across file boundaries, gaps, layout changes, timeline gestures and snapshot fallback. This measures browser behavior with local fixtures. The number of simultaneous streams a phone can decode depends on the device, codec and resolution.
+
+Motion tests compare synthetic scenes with a global brightness shift, local movement, stationary regions and both changes at once. The recorder estimates a shift only if at least 70% of the samples move in the same direction by eight or more luminance levels and over half the samples fall within 14 levels of the median change. It counts only pixels that exceed the change threshold before and after compensation. The tests do not establish a false alarm rate for a specific camera.
+
 ## Slow storage
 
 In `tests/slow_storage.rs`, seven synthetic cameras stream H.264 continuously. Once recording starts, the test holds the index lock for 16 seconds. With the original implementation, each camera logged a disconnect and a clock jump. With the bounded queue, all seven connections stayed open. FFmpeg decoded one continuous file per camera, each with at least 160 frames. The duration in the index matched the frame count at 10 frames per second.

@@ -28,11 +28,23 @@ cargo run --locked
 
 Open [the local dashboard](http://127.0.0.1:19864/). Use the one-time setup code from `setup.token` in the data directory to create the owner account. In the system settings, add `rtsp://127.0.0.1:18554/stream` as a camera and select continuous recording. The first clip appears in the archive after about 30 seconds or when you stop the service cleanly. New installations start with a 2 GB recording quota and a 5 GB free-space reserve.
 
-To change the owner’s password, open the system settings and select **Change password** in the profile section. Enter your current password, then enter the new password twice. This signs you out on other devices and revokes existing push subscriptions. Sign in again on those devices to resume notifications. To edit a camera’s separate credentials, open its connection settings and select the username and password option under camera access.
-
 The default build supports H.264. For H.265, build the [optional HEVC decoder](packaging/hevc/README.md) and pass `--features hevc` to Cargo. This build uses libavcodec to decode both formats inside the service. On systems with limited memory, choose a lower-resolution substream for motion detection.
 
 For Synology DSM, follow the [SPK build and installation instructions](packaging/README.md). The package targets x86-64 DSM systems. OpenNVR listens only on the loopback interface. DSM serves the dashboard over HTTPS at `/opennvr/`.
+
+## Accounts and access
+
+Each user can change their password in **System → Profile**. Enter the current password and the new password twice. This signs you out on other devices and revokes push subscriptions. Sign in again and enable background delivery on each device. Camera credentials are separate and belong in the camera connection settings.
+
+Owners manage accounts under **System → Users**. A viewer can see selected cameras or all current cameras. Only **Full access** grants ownership, including control over accounts and future cameras. Confirm ownership changes with your own password.
+
+To transfer ownership, create or promote a second owner and verify that account in a separate browser session. Then remove the original account or change its role. The service rejects attempts to delete or demote the last owner. Changing another user's password or access ends their sessions and revokes their subscriptions. Recordings stay with the recorder.
+
+## Reviewing video
+
+In **Archive**, choose a grid layout or open **Cameras** to select a group. Up to nine cameras share a playback clock on each page. The timeline shows a separate row for each camera. Select a tile to list, download or protect that camera's recordings. With **Skip gaps** enabled, playback jumps ahead only when every visible camera has a gap.
+
+Select the displayed time to enter hours, minutes and seconds. Use the timeline buttons, a mouse wheel or a two-finger pinch to zoom from a full day down to ten seconds. Drag the time ruler to scroll or select a position on a recording track to seek. The selected time zone determines the day boundaries and defaults to the browser's time zone.
 
 ## How recording works
 
@@ -40,11 +52,13 @@ For Synology DSM, follow the [SPK build and installation instructions](packaging
 - Owners can set a recording quota for each camera from the camera list in the system settings. The dashboard shows archive usage in decimal MB, including data already written to open segments. Set the quota to zero to disable the individual limit. When a camera reaches its quota, OpenNVR deletes that camera’s oldest unprotected recordings first. The shared quota and free-space reserve still apply across all cameras. To allocate independent budgets, keep the sum of the individual quotas within the shared quota.
 - Owners can pause a camera in the system settings and keep its archive. Connection diagnostics report separately on the recording and analysis streams. If an anonymous source sends nonstandard RTSP replies, the service can try a second parser on the next connection.
 - The recorder copies compressed access units directly to a video-only MP4 track. Each file starts on a keyframe. The recorder normally syncs data to disk in batches every 1.8 seconds. On restart, it verifies frame checksums and makes the intact portion of each interrupted recording available. If a failure occurred between a file rename and the database commit, it reindexes the file.
-- Motion detection samples luminance twice per second and can use a separate stream. The detector evaluates each polygon independently. For each camera, OpenNVR buffers up to 24 MiB or 4,096 frames of pre-event video, whichever limit it reaches first. The actual duration depends on bitrate and keyframe spacing.
+- Motion detection samples luminance twice per second and can use a separate stream. The detector estimates uniform brightness changes across the frame before evaluating each polygon independently. This reduces triggers from abrupt exposure changes. Local light sources, shadows and moving objects can still trigger recordings. For each camera, OpenNVR buffers up to 24 MiB or 4,096 frames of pre-event video, whichever limit it reaches first. The actual duration depends on bitrate and keyframe spacing.
 - After motion stops, the recorder saves the configured post-roll and finishes the current group of pictures. A second event before the next keyframe can use the same video. If keyframes stop arriving, this extension ends at most 60 seconds after the current file began.
 - In motion mode, if previews stop for three seconds while the main stream remains healthy, OpenNVR starts recording that stream continuously. Motion mode resumes once previews return and the configured post-roll interval elapses. The usual quota still applies, so a prolonged detector outage can shorten archive retention.
 - Continuous recording, motion recording and live-only viewing share the same camera access controls. The archive supports byte-range requests, displays gaps on the timeline and lets you protect recordings and play them at up to 10× speed. Live playback uses Media Source Extensions and the browser’s decoder for the original codec. If the browser lacks that decoder, the dashboard refreshes live previews and lets you seek through still frames from recordings or download the original MP4.
 - Web Push is optional. Delivery requires a supported provider and network access. The recorder keeps a local event history. The progressive web app caches only public interface assets.
+
+On iPhone or iPad, add the HTTPS dashboard to the Home Screen, launch it from its icon and sign in. In **Notifications**, allow alerts, enable background delivery and send a delivery test. Check the selected cameras, event types and quiet hours. A local notification test alone does not verify background delivery. Disable alerts on a shared device before signing out, since a background subscription can outlive a session.
 
 ## Verification
 
@@ -61,6 +75,9 @@ python3 tests/detector_fallback.py
 python3 tests/retrigger.py
 python3 tests/reserve.py
 python3 tests/panel.py
+python3 tests/accounts.py
+python3 tests/account_panel.py
+python3 tests/archive_panel.py
 python3 packaging/test_package.py -v
 ```
 

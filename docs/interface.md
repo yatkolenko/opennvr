@@ -17,6 +17,8 @@ On phones, keep the main controls within thumb reach. Provide touch targets of a
 
 - Show each camera's recording mode as continuous, motion-triggered or off. Let users draw zones on a fresh frame, adjust sensitivity and test motion detection.
 - Combine a calendar, a day timeline, motion markers and navigation between clips in the archive. Offer ×1, ×2, ×5 and ×10 playback. Keep the selected speed when switching clips.
+- Keep all visible camera tracks on one clock. Mark missing footage on the affected tile. Skip an interval only if no displayed camera has video. Show motion, stream loss and recorder restarts separately.
+- Let users enter an exact local time, including a choice of occurrence when the clock moves back. Support zoom controls, mouse wheel and pinch gestures. Keep a cursor visible when users resize the timeline.
 - Highlight recordings on the timeline using the actual start and end times of the video. Leave gaps empty. Show an error if the list of recordings fails to load. In “Skip gaps” mode, advance to the next clip and show the time of the jump.
 - Support searches by camera, date and tag. Hide empty tags. Clearly identify events with no available video.
 
