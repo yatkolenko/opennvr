@@ -16,6 +16,49 @@ const ROWS: usize = 120;
 const HALF_SECOND: i64 = 45_000;
 const MAX_EDGE: usize = 640;
 
+// On some cameras an exposure jump adds different offsets to different
+// parts of the picture. Only consider that case if at least 90% of the
+// entire view changes in the same direction. Never fit a zone in isolation.
+fn suppress_local_exposure(before: &mut [u8], after: &[u8]) {
+    let mut brighter = 0;
+    let mut darker = 0;
+    for (&a, &b) in before.iter().zip(after) {
+        let delta = i16::from(b) - i16::from(a);
+        brighter += usize::from(delta >= 8);
+        darker += usize::from(delta <= -8);
+    }
+    if brighter.max(darker) * 10 < before.len() * 9 {
+        return;
+    }
+    let direction = if brighter > darker { 1 } else { -1 };
+    const SIDE: usize = 20;
+    let mut patch = [0i16; SIDE * SIDE];
+    for y in (0..ROWS).step_by(SIDE) {
+        for x in (0..COLS).step_by(SIDE) {
+            let index = |k: usize| (y + k / SIDE) * COLS + x + k % SIDE;
+            for (k, value) in patch.iter_mut().enumerate() {
+                let i = index(k);
+                *value = i16::from(after[i]) - i16::from(before[i]);
+            }
+            let half = patch.len() / 2;
+            let delta = *patch.select_nth_unstable(half).1;
+            if delta * direction < 8
+                || patch.iter().filter(|v| v.abs_diff(delta) <= 14).count() <= half
+            {
+                continue;
+            }
+            // Only mask differences consistent with the local light shift.
+            // The unmodified new picture becomes the next baseline.
+            for k in 0..patch.len() {
+                let i = index(k);
+                if (i16::from(after[i]) - i16::from(before[i])).abs_diff(delta) <= 24 {
+                    before[i] = after[i];
+                }
+            }
+        }
+    }
+}
+
 // Estimate the exposure change over the whole view, never just inside
 // a small zone that a single moving object could completely cover.
 fn exposure_shift(before: &[u8], after: &[u8]) -> i16 {
@@ -109,6 +152,7 @@ pub struct Detector {
     packet: Vec<u8>,
     last_frame: Option<i64>,
     last_sample: Option<i64>,
+    local_exposure: bool,
     zones: Vec<Zone>,
     previous: Vec<u8>,
     current: Vec<u8>,
@@ -135,11 +179,16 @@ impl Detector {
             packet: Vec::new(),
             last_frame: None,
             last_sample: None,
+            local_exposure: false,
             zones,
             previous: vec![0; COLS * ROWS],
             current: vec![0; COLS * ROWS],
             pixels: Vec::new(),
         })
+    }
+
+    pub(crate) fn set_local_exposure(&mut self, enabled: bool) {
+        self.local_exposure = enabled;
     }
 
     /// Discard reference pictures after a transport or queue gap. The next
@@ -256,6 +305,9 @@ impl Detector {
     fn compare(&mut self, jpeg: Bytes, pts: i64) -> (Bytes, bool) {
         let motion = self.last_sample.is_some_and(|_| {
             let shift = exposure_shift(&self.previous, &self.current);
+            if self.local_exposure {
+                suppress_local_exposure(&mut self.previous, &self.current);
+            }
             self.zones
                 .iter()
                 .any(|zone| zone.changed(&self.previous, &self.current, shift))
@@ -410,6 +462,40 @@ mod tests {
         assert_eq!(exposure_shift(&before, &scene), 0);
         assert_eq!(exposure_shift(&[0; 10], &[255; 10]), 255);
         assert_eq!(exposure_shift(&[255; 10], &[0; 10]), -255);
+    }
+
+    #[test]
+    fn optional_flash_filter_keeps_local_motion_and_clean_reference_frames() {
+        let zone = vec![[0., 0.], [0.125, 0.], [0.125, 0.166], [0., 0.166]];
+        let mut detector = Detector::new(&[zone], 1).unwrap();
+        let dim = vec![40; COLS * ROWS];
+        let mut lit = vec![90; COLS * ROWS];
+        for row in lit.chunks_mut(COLS).take(20) {
+            row[..20].fill(152);
+        }
+        let compare = |d: &mut Detector, frame: &[u8]| {
+            d.current.copy_from_slice(frame);
+            let pts = d.last_sample.unwrap_or(0) + HALF_SECOND;
+            let result = d.compare(Bytes::new(), pts).1;
+            assert_eq!(d.previous, frame);
+            result
+        };
+        assert!(!compare(&mut detector, &dim));
+        assert!(compare(&mut detector, &lit));
+        detector.set_local_exposure(true);
+        assert!(!compare(&mut detector, &dim));
+        assert!(!compare(&mut detector, &lit));
+        let mut moving = dim.clone();
+        for row in moving.chunks_mut(COLS).take(8) {
+            row[..8].fill(230);
+        }
+        assert!(compare(&mut detector, &moving));
+        assert!(compare(&mut detector, &dim));
+        let mut local = dim.clone();
+        for row in local.chunks_mut(COLS).take(20) {
+            row[..20].fill(152);
+        }
+        assert!(compare(&mut detector, &local));
     }
 
     #[test]

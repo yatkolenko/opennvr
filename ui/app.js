@@ -61,6 +61,7 @@ const statuses = {
   auth:'Проверьте доступ к камере', stalled:'Кадр застыл', storage:'Ошибка записи',
 };
 const eventNames = {
+  detector_fallback:'Запись при сбое анализа движения',
   motion:'Движение', offline:'Нет связи', stalled:'Кадр застыл', auth:'Отказ в доступе',
   storage:'Ошибка записи', clock:'Изменение времени', restart:'Перезапуск',
   online:'Связь восстановлена',
@@ -571,7 +572,7 @@ function cameraEditor(camera, section) {
     };
     if (section) {
       // Keep other settings intact if another administrator just updated them.
-      const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity'];
+      const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity','local_exposure'];
       for (const key of Object.keys(data)) if (!edited.includes(key)) data[key] = latest[key];
     }
     if (!section) connection.apply(data);

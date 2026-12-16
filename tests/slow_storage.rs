@@ -58,6 +58,7 @@ async fn delayed_index_keeps_continuous_recordings_intact() {
             paused: false,
             zones: vec![],
             sensitivity: 90,
+            local_exposure: false,
             pre: 5,
             post: 2,
             priority: 5,

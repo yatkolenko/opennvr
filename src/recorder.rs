@@ -206,6 +206,7 @@ impl Service {
                 detector_feed.state.lock().unwrap().detector_reason = Some("detector_config");
                 return;
             };
+            detector.set_local_exposure(config.local_exposure);
             while let Some(event) = frames.blocking_recv() {
                 match event {
                     Event::Offline(reason) => {
@@ -250,6 +251,7 @@ impl Service {
                 r.failed();
             }
             r.clear_motion(now());
+            r.end_fallback(now());
             let _ = r.feed.live.send(None);
         }));
         workers.insert(cid, Worker { stop, tasks });
@@ -538,6 +540,7 @@ fn codec(frame: &Frame) -> &'static str {
 struct Recorder {
     config: Camera,
     detector: DetectorGuard,
+    fallback_event: Option<i64>,
     store: Arc<Store>,
     feed: Feed,
     segment: Option<Segment>,
@@ -555,6 +558,7 @@ impl Recorder {
         Self {
             config,
             detector: DetectorGuard::default(),
+            fallback_event: None,
             store,
             feed,
             segment: None,
@@ -585,6 +589,11 @@ impl Recorder {
             let _ = self.store.end_event(event, t);
         }
     }
+    fn end_fallback(&mut self, t: i64) {
+        if let Some(event) = self.fallback_event.take() {
+            let _ = self.store.end_event(event, t);
+        }
+    }
     fn reset(&mut self, t: i64) {
         self.avcc = Bytes::new();
         self.anchor = None;
@@ -593,6 +602,7 @@ impl Recorder {
         self.ring.clear();
         self.buffered = 0;
         self.clear_motion(t);
+        self.end_fallback(t);
         let _ = self.feed.live.send(None);
     }
     fn gap(&mut self, kind: &'static str) {
@@ -685,6 +695,7 @@ impl Recorder {
             utc: utc + (frame.pts - pts) / 90,
             frame,
         };
+        let was_healthy = matches!(self.detector, DetectorGuard::Healthy);
         {
             let mut state = self.feed.state.lock().unwrap();
             state.status = "online";
@@ -709,6 +720,17 @@ impl Recorder {
             }
         }
         let _ = self.feed.live.send(Some(stamp.frame.clone()));
+        // Record the cause once per interval, including the recovery tail.
+        // A missing diagnostic must never prevent the fail-safe write.
+        let healthy = matches!(self.detector, DetectorGuard::Healthy);
+        if was_healthy && !healthy {
+            self.fallback_event = self
+                .store
+                .start_event(&self.config.id, "detector_fallback", t)
+                .ok();
+        } else if !was_healthy && healthy {
+            self.end_fallback(t);
+        }
         if let Some(trigger) = motion.filter(|m| *m >= self.since) {
             let event = match self.active {
                 Some((event, _)) => event,
@@ -725,8 +747,7 @@ impl Recorder {
             self.clear_motion(t);
         }
         let wanted = self.config.mode == "continuous"
-            || (self.config.mode == "motion"
-                && (self.active.is_some() || !matches!(self.detector, DetectorGuard::Healthy)));
+            || (self.config.mode == "motion" && (self.active.is_some() || !healthy));
         if !wanted {
             // Closing on a dependent picture leaves the pre-roll empty until
             // the next keyframe. Save the rest of this GOP so another trigger
@@ -836,6 +857,7 @@ mod tests {
             paused: true,
             zones: vec![],
             sensitivity: 75,
+            local_exposure: false,
             pre: 5,
             post: 5,
             priority: 5,

@@ -57,6 +57,8 @@ def run():
         during = status()
         assert during["status"] == "online" and during["detector_reason"] == "detector_timeout"
         assert during["last_frame"] > before["last_frame"] and during["last_saved"] is not None
+        incident, = request("events" + query)
+        assert incident["kind"] == "detector_fallback" and incident["end"] is None
         control.write_text("still")
         wait(lambda: status()["last_detection"] > during["last_detection"])
         recovered = time.monotonic()
@@ -64,9 +66,12 @@ def run():
         wait(lambda: not status()["detector_fallback"] and not status()["recording"], 6)
         assert time.monotonic() - recovered >= 1.5
         assert status()["detector_reason"] is None
-        assert not request("events" + query)
+        saved, = request("events" + query)
+        assert saved["kind"] == "detector_fallback" and saved["id"] == incident["id"]
+        assert saved["end"] - saved["start"] >= 1500
         clips = request("archive" + query)
         assert len(clips) == 1 and clips[0]["end"] - clips[0]["start"] >= 5000
+        assert saved["video"] == clips[0]["id"]
         assert 0 < clips[0]["size"] <= 10_000_000
         for path in (main_stats, sub_stats):
             stats = json.loads(path.read_text())

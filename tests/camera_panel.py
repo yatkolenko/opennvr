@@ -38,6 +38,7 @@ def exercise(page, root, port):
                   sub_url=f"rtsp://{secondary}/low/{path}?token={query}")
     assert page.request.post(cameras, headers={"X-CSRF": csrf}, data=config).ok
     camera, = page.request.get(cameras).json()
+    assert camera["local_exposure"] is False
     connection = cameras + "/" + camera["id"] + "/connection"
     page.reload()
     dialog = page.locator("dialog.camera-dialog")
@@ -109,7 +110,20 @@ def exercise(page, root, port):
 
     page.set_viewport_size(dict(width=1360, height=768))
     open_camera()
+    dialog.get_by_text("Зоны движения", exact=True).click()
+    filter_light = dialog.get_by_role("checkbox", name="Фильтровать резкие перепады освещения")
+    assert not filter_light.is_checked()
+    filter_light.check()
     save()
+    # Older clients omit the optional field when changing unrelated settings.
+    assert page.request.post(cameras, headers={"X-CSRF": csrf}, data=dict(config, id=camera["id"])).ok
+    assert page.request.get(cameras).json()[0]["local_exposure"] is True
+    open_camera()
+    dialog.get_by_text("Зоны движения", exact=True).click()
+    assert filter_light.is_checked()
+    filter_light.uncheck()
+    save()
+    assert page.request.get(cameras).json()[0]["local_exposure"] is False
     open_camera()
     name = "Renamed"
     dialog.get_by_label("Название", exact=True).fill(name)

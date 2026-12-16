@@ -366,6 +366,9 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
   const sensitivity = el('input', {type:'range', min:1, max:100, value:camera?.sensitivity ?? 50});
   const value = el('output', {}, sensitivity.value);
   const title = el('span', {}, 'Чувствительность · ', value);
+  const exposure = el('input', {type:'checkbox', checked:!!camera?.local_exposure});
+  const lightFilter = el('label', {class:'check'}, exposure, 'Фильтровать резкие перепады освещения');
+  const filterHint = el('small', {}, 'При резком изменении яркости почти всего кадра сравнивать освещение по участкам. Движение на фоне вспышки можно пропустить.');
   const node = el('details', {}, el('summary', {}, 'Зоны движения'));
   // Like the detector, require at least one sample centre inside the polygon.
   function includesSample(points) {
@@ -378,11 +381,12 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     if (draft.length) throw new Error('Завершите или отмените новую зону.');
     const invalid = zones.findIndex(z => !includesSample(z));
     if (invalid >= 0) throw new Error('Зона ' + (invalid+1) + ' слишком узкая. Раздвиньте вершины.');
-    return {zones, sensitivity:+sensitivity.value};
+    return {zones, sensitivity:+sensitivity.value, local_exposure:exposure.checked};
   }
   if (!camera) {
     sensitivity.oninput = () => { value.textContent = sensitivity.value; };
-    node.append(field(title,sensitivity), el('p',{},'Сохраните камеру. Когда появится изображение, откройте «Зоны движения» у этой камеры.'));
+    node.append(field(title,sensitivity), lightFilter, filterHint,
+      el('p',{},'Сохраните камеру. Когда появится изображение, откройте «Зоны движения» у этой камеры.'));
     return {node, read};
   }
   const canvas = el('canvas', {class:'zone', width:640, height:360, tabindex:'0',
@@ -617,7 +621,22 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
       if (delta >= 8) brighter++;
       if (delta <= -8) darker++;
     }
-    if (Math.max(brighter,darker)*10 < after.length*7) return 0;
+    const aligned = Math.max(brighter,darker)*10;
+    if (aligned < after.length*7) return 0;
+    if (exposure.checked && aligned >= after.length*9) {
+      const patch = new Int16Array(400);
+      const direction = brighter > darker ? 1 : -1;
+      for (let y=0; y<120; y+=20) for (let x=0; x<160; x+=20) {
+        const index = k => (y+Math.floor(k/20))*160+x+k%20;
+        for (let k=0; k<400; k++) patch[k] = after[index(k)]-before[index(k)];
+        const median = patch.sort()[200];
+        if (median*direction < 8 || patch.filter(d => Math.abs(d-median)<=14).length <= 200) continue;
+        for (let k=0; k<400; k++) {
+          const i = index(k);
+          if (Math.abs(after[i]-before[i]-median)<=24) before[i] = after[i];
+        }
+      }
+    }
     for (let i=0; i<histogram.length; i++) {
       cumulative += histogram[i];
       if (cumulative <= after.length/2) continue;
@@ -680,7 +699,7 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     hint, canvas,
     el('div', {class:'row wrap between'}, counter, message), error,
     el('div', {class:'row wrap'}, finish, undo, cancel, remove), precise,
-    field(title,sensitivity),
+    field(title,sensitivity), lightFilter, filterHint,
     el('div', {class:'row wrap'}, btn('Обновить кадр', load, 'refresh'), test),
     preview, el('small',{},'Проверка по снимкам приблизительная. Она не включает запись.')));
   node.ontoggle = () => { if (node.open) load(); else clearTimeout(timer); };

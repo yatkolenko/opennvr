@@ -62,6 +62,8 @@ pub struct Camera {
     pub paused: bool,
     pub zones: Vec<Vec<[f64; 2]>>,
     pub sensitivity: u8,
+    #[serde(default)]
+    pub local_exposure: bool,
     pub pre: u32,
     pub post: u32,
     pub priority: u8,
@@ -480,6 +482,7 @@ mod tests {
             paused: false,
             zones: vec![],
             sensitivity: 80,
+            local_exposure: false,
             pre: 5,
             post: 5,
             priority: 5,

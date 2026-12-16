@@ -624,6 +624,7 @@ struct Edit {
     paused: bool,
     zones: Vec<Vec<[f64; 2]>>,
     sensitivity: u8,
+    local_exposure: Option<bool>,
     pre: u32,
     post: u32,
     priority: u8,
@@ -776,6 +777,9 @@ async fn apply_camera(a: App, h: HeaderMap, data: Edit) -> Api {
             paused: data.paused,
             zones: data.zones,
             sensitivity: data.sensitivity,
+            local_exposure: data
+                .local_exposure
+                .unwrap_or_else(|| current.is_some_and(|c| c.local_exposure)),
             pre: data.pre,
             post: data.post,
             days: data.days,
