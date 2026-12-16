@@ -181,6 +181,10 @@ struct Inner {
 }
 
 impl Push {
+    pub(crate) fn registry_present(store: &Store) -> bool {
+        store.root.join(REGISTRY).try_exists().unwrap_or(true)
+    }
+
     pub fn start(store: Arc<Store>) -> Result<Self> {
         let cursor = Cursor::new(&store)?;
         let inner = Arc::new(Inner::load(store)?);
@@ -192,8 +196,8 @@ impl Push {
         json!({"key":public_key(&self.0.signing)})
     }
 
-    pub fn revoke(&self, user: &str) {
-        let _ = self.0.remove(user, None);
+    pub fn revoke(&self, user: &str) -> Result<()> {
+        self.0.remove(user, None).map(|_| ())
     }
 
     pub async fn update(&self, user: &str, command: Command) -> Result<Value, Code> {
@@ -402,12 +406,13 @@ impl Inner {
 
     fn remove(&self, owner: &str, device_id: Option<&str>) -> Result<bool> {
         let mut devices = self.devices.lock().unwrap();
-        let before = devices.len();
-        devices.retain(|d| d.owner != owner || device_id.is_some_and(|id| id != d.id));
-        if before == devices.len() {
+        let mut next = devices.clone();
+        next.retain(|d| d.owner != owner || device_id.is_some_and(|id| id != d.id));
+        if next.len() == devices.len() {
             return Ok(false);
         }
-        self.save(&devices)?;
+        self.save(&next)?;
+        *devices = next;
         Ok(true)
     }
 

@@ -77,6 +77,8 @@ struct Server {
     push: Option<crate::push::Push>,
     svc: Arc<Service>,
     sessions: Mutex<HashMap<String, Session>>,
+    // Opaque tokens for open edit forms. Like sessions they expire on restart.
+    revisions: Mutex<HashMap<String, String>>,
     attempts: Mutex<VecDeque<Instant>>,
     hashing: Arc<Semaphore>,
     storage: Arc<Semaphore>,
@@ -114,6 +116,71 @@ impl Server {
             .conn()
             .query_row("SELECT NOT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))
             .map_err(internal)
+    }
+    // Account mutations hold the edit guard. Check identity and original role
+    // before hashing passwords, without holding the SQLite connection.
+    fn user_role(&self, name: &str, revision: Option<&str>) -> Api<Option<bool>> {
+        let role = self
+            .svc
+            .store
+            .conn()
+            .query_row("SELECT admin FROM users WHERE name=?", [name], |r| r.get(0))
+            .optional()
+            .map_err(internal)?;
+        if let Some(expected) = revision {
+            let tokens = self.revisions.lock().unwrap();
+            if role.is_none() || tokens.get(name).map(String::as_str) != Some(expected) {
+                return Err(Code::PRECONDITION_FAILED);
+            }
+        }
+        Ok(role)
+    }
+    fn confirm_admin(&self, actor: &Session, password: Option<String>) -> Api<()> {
+        let password = password.ok_or(Code::FORBIDDEN)?;
+        let digest = self
+            .svc
+            .store
+            .conn()
+            .query_row(
+                "SELECT hash FROM users WHERE name=? AND admin=1",
+                [&actor.name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or(Code::FORBIDDEN)?;
+        verify(password, digest)
+    }
+    fn revoke_devices(&self, name: &str, dropping_admin: bool) -> Api<()> {
+        // Check before touching subscriptions. The write below independently
+        // enforces this invariant even if the table changes in the meantime.
+        if dropping_admin
+            && !self
+                .svc
+                .store
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE admin=1 AND name<>?)",
+                    [name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(internal)?
+        {
+            return Err(Code::CONFLICT);
+        }
+        if let Some(push) = &self.push {
+            push.revoke(name).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        }
+        Ok(())
+    }
+    // Call while still holding the connection, after commit. A concurrent
+    // /users read can never pair a new row with an old form token.
+    fn invalidate(&self, name: &str, keep_sid: Option<&str>) {
+        self.revisions.lock().unwrap().remove(name);
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|sid, s| s.name != name || Some(sid.as_str()) == keep_sid);
     }
     fn limit(&self) -> Api<()> {
         let mut queue = self.attempts.lock().unwrap();
@@ -343,6 +410,7 @@ async fn change_password(
             .ok_or(Code::UNAUTHORIZED)?;
         verify(data.current_password, digest.clone())?;
         let replacement = hash(data.new_password)?;
+        a.revoke_devices(&session.name, false)?;
         {
             let db = a.svc.store.conn();
             // Never hold the session table across a slow WAL commit. Account
@@ -357,13 +425,7 @@ async fn change_password(
             if changed != 1 {
                 return Err(Code::UNAUTHORIZED);
             }
-            a.sessions
-                .lock()
-                .unwrap()
-                .retain(|id, s| id == sid || s.name != session.name);
-        }
-        if let Some(push) = &a.push {
-            push.revoke(&session.name);
+            a.invalidate(&session.name, Some(sid));
         }
         ok()
     })
@@ -376,6 +438,7 @@ async fn users(State(a): State<App>, h: HeaderMap) -> Api {
             return Err(Code::FORBIDDEN);
         }
         let db = a.svc.store.conn();
+        a.auth(&h)?;
         let mut query = db
             .prepare("SELECT name,admin,cameras FROM users ORDER BY name")
             .map_err(internal)?;
@@ -392,7 +455,14 @@ async fn users(State(a): State<App>, h: HeaderMap) -> Api {
         {
             let (name, admin, cameras) = row.map_err(internal)?;
             let cameras = serde_json::from_str::<Vec<String>>(&cameras).map_err(internal)?;
-            users.push(json!({"name":name,"admin":admin,"cameras":cameras}));
+            let revision = a
+                .revisions
+                .lock()
+                .unwrap()
+                .entry(name.clone())
+                .or_insert_with(id)
+                .clone();
+            users.push(json!({"name":name,"admin":admin,"cameras":cameras,"revision":revision}));
         }
         Ok(Json(Value::Array(users)))
     })
@@ -400,69 +470,116 @@ async fn users(State(a): State<App>, h: HeaderMap) -> Api {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Viewer {
+struct UserEdit {
     name: String,
     password: String,
     cameras: Vec<String>,
+    admin: Option<bool>,
+    current_password: Option<String>,
+    revision: Option<String>,
 }
-async fn viewer(State(a): State<App>, h: HeaderMap, Json(v): Json<Viewer>) -> Api {
+async fn save_user(State(a): State<App>, h: HeaderMap, Json(v): Json<UserEdit>) -> Api {
     a.edit(&h, true)?;
-    account(&a, false, move |a| {
-        a.edit(&h, true)?;
-        require(
-            name_ok(&v.name)
-                && v.cameras.len() <= 64
-                && v.cameras
-                    .iter()
-                    .all(|id| a.svc.feeds.lock().unwrap().contains_key(id)),
-        )?;
+    let admin = v.admin.unwrap_or(false);
+    require(name_ok(&v.name) && v.cameras.len() <= 64 && (!admin || v.cameras.is_empty()))?;
+    require(v.admin.is_some() || v.revision.is_none())?;
+    account(&a, v.current_password.is_some(), move |a| {
+        let actor = a.edit(&h, true)?;
+        let old = a.user_role(&v.name, v.revision.as_deref())?;
+        // Legacy requests without a role may upsert viewers only. With a
+        // role, omitting the form token means create, never edit by name.
+        if v.revision.is_none() && (old == Some(true) || (v.admin.is_some() && old.is_some())) {
+            return Err(Code::CONFLICT);
+        }
+        if old.is_none() && v.password.is_empty() && v.admin.is_none() {
+            return Err(Code::CONFLICT);
+        }
+        require(if v.password.is_empty() {
+            old.is_some()
+        } else {
+            actor.name != v.name && password_ok(&v.password)
+        })?;
+        {
+            let feeds = a.svc.feeds.lock().unwrap();
+            require(v.cameras.iter().all(|cid| feeds.contains_key(cid)))?;
+        }
+        if admin || old == Some(true) {
+            a.confirm_admin(&actor, v.current_password)?;
+        }
+        let digest = (!v.password.is_empty())
+            .then(|| hash(v.password))
+            .transpose()?;
+        // A password change or deletion also invalidates the device's stored
+        // account fingerprint. A role-only edit must revoke devices on disk
+        // even if the notification service failed to start this time.
+        if digest.is_none() && a.push.is_none() && crate::push::Push::registry_present(&a.svc.store)
+        {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
         let list = serde_json::to_string(&v.cameras).map_err(internal)?;
-        let changed = if v.password.is_empty() {
-            a.svc.store.conn().execute(
-                "UPDATE users SET cameras=? WHERE name=? AND admin=0",
-                params![list, v.name],
+        if old.is_some() {
+            a.revoke_devices(&v.name, old == Some(true) && !admin)?;
+        }
+        let db = a.svc.store.conn();
+        a.edit(&h, true)?;
+        let changed = if let Some(previous) = old {
+            db.execute(
+                "UPDATE users SET hash=coalesce(?1,hash), cameras=?2, admin=?3
+                 WHERE name=?4 AND admin=?5 AND (admin=0 OR ?3=1 OR
+                 EXISTS(SELECT 1 FROM users WHERE admin=1 AND name<>?4))",
+                params![digest, list, admin, v.name, previous],
             )
         } else {
-            require(password_ok(&v.password))?;
-            let digest = hash(v.password)?;
-            a.svc.store.conn().execute(
-                "INSERT INTO users VALUES(?,?,0,?) ON CONFLICT(name) DO UPDATE SET
-             hash=excluded.hash,cameras=excluded.cameras WHERE admin=0",
-                params![v.name, digest, list],
+            db.execute(
+                "INSERT INTO users(name,hash,admin,cameras) VALUES(?,?,?,?)
+                 ON CONFLICT(name) DO NOTHING",
+                params![v.name, digest, admin, list],
             )
         }
         .map_err(internal)?;
         if changed == 0 {
             return Err(Code::CONFLICT);
         }
-        a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
-        if let Some(push) = &a.push {
-            push.revoke(&v.name);
-        }
+        a.invalidate(&v.name, None);
         ok()
     })
     .await
 }
 #[derive(Deserialize)]
-struct Name {
+#[serde(deny_unknown_fields)]
+struct RemoveUser {
     name: String,
+    current_password: Option<String>,
+    revision: Option<String>,
 }
-async fn remove_user(State(a): State<App>, h: HeaderMap, Json(v): Json<Name>) -> Api {
+async fn remove_user(State(a): State<App>, h: HeaderMap, Json(v): Json<RemoveUser>) -> Api {
     a.edit(&h, true)?;
-    account(&a, false, move |a| {
-        a.edit(&h, true)?;
-        require(
-            a.svc
-                .store
-                .conn()
-                .execute("DELETE FROM users WHERE name=? AND admin=0", [&v.name])
-                .map_err(internal)?
-                == 1,
-        )?;
-        a.sessions.lock().unwrap().retain(|_, s| s.name != v.name);
-        if let Some(push) = &a.push {
-            push.revoke(&v.name);
+    account(&a, v.current_password.is_some(), move |a| {
+        let actor = a.edit(&h, true)?;
+        let admin = a
+            .user_role(&v.name, v.revision.as_deref())?
+            .ok_or(Code::BAD_REQUEST)?;
+        if admin {
+            a.confirm_admin(&actor, v.current_password)?;
+            if v.revision.is_none() {
+                return Err(Code::PRECONDITION_FAILED);
+            }
         }
+        a.revoke_devices(&v.name, admin)?;
+        let db = a.svc.store.conn();
+        a.edit(&h, true)?;
+        if db
+            .execute(
+                "DELETE FROM users WHERE name=?1 AND admin=?2 AND (admin=0 OR
+             EXISTS(SELECT 1 FROM users WHERE admin=1 AND name<>?1))",
+                params![v.name, admin],
+            )
+            .map_err(internal)?
+            != 1
+        {
+            return Err(Code::CONFLICT);
+        }
+        a.invalidate(&v.name, None);
         ok()
     })
     .await
@@ -799,7 +916,8 @@ async fn protect(
     Path(id): Path<String>,
     Json(data): Json<Protect>,
 ) -> Api {
-    storage(&a, move |a| {
+    a.edit(&h, true)?;
+    account(&a, false, move |a| {
         a.edit(&h, true)?;
         if a.svc
             .store
@@ -853,7 +971,8 @@ struct Limits {
     reserve_mb: i64,
 }
 async fn limits(State(a): State<App>, h: HeaderMap, Json(q): Json<Limits>) -> Api {
-    storage(&a, move |a| {
+    a.edit(&h, true)?;
+    account(&a, false, move |a| {
         a.edit(&h, true)?;
         require(
             (1..=1_000_000_000).contains(&q.quota_mb)
@@ -939,6 +1058,7 @@ fn server(svc: Arc<Service>, secure: bool) -> App {
         push: crate::push::Push::start(svc.store.clone()).ok(),
         svc,
         sessions: Default::default(),
+        revisions: Default::default(),
         attempts: Default::default(),
         hashing: Arc::new(Semaphore::new(2)),
         storage: Arc::new(Semaphore::new(STORAGE_JOBS)),
@@ -956,7 +1076,7 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/password", post(change_password))
-        .route("/api/users", get(users).post(viewer))
+        .route("/api/users", get(users).post(save_user))
         .route("/api/users/remove", post(remove_user))
         .route("/api/cameras", get(cameras).post(update_camera))
         .route("/api/cameras/{id}/snapshot", get(snapshot))
