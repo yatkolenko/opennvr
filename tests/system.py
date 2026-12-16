@@ -200,6 +200,35 @@ def connection_details(server):
     owner(path, code=401)
 
 
+def push_status(server):
+    # No cameras, no event types and no test command. Check only registration
+    # metadata against simulated public points. Nothing leaves the recorder.
+    owner = server.request
+    account = dict(name="push-viewer", password=secrets.token_urlsafe(24))
+    owner("users", dict(account, cameras=[]))
+    visitor = TestServer(server.data)
+    visitor.connect(server.origin)
+    visitor.request("push", code=401)
+    visitor.request("login", account)
+    key = owner("push")["key"]
+    empty = dict(key=key, total=0, apple=0, registered=None)
+    assert owner("push") == empty
+    ids = []
+    for domain in ("web.push.apple.com", "fcm.googleapis.com/fcm/send"):
+        keys = dict(p256dh=key, auth=secrets.token_urlsafe(16))
+        subscription = dict(endpoint="https://" + domain + "/synthetic", keys=keys)
+        reply = owner("push", dict(action="subscribe", subscription=subscription, cameras=[],
+                                   types=[], start="", end="", zone="UTC"))
+        ids.append(reply["id"])
+    headers = {"X-Push-Device": ids[0]}
+    assert owner("push", **headers) == dict(empty, total=2, apple=1, registered=True)
+    assert visitor.request("push", **headers) == dict(empty, registered=False)
+    assert owner("push", code=400, **{"X-Push-Device": "invalid"}) == 400
+    for device in ids:
+        owner("push", dict(action="unsubscribe", id=device))
+    assert owner("push", **headers) == dict(empty, registered=False)
+
+
 def run(root, server, port):
     s = server.request
     server.start()
@@ -294,6 +323,7 @@ def run(root, server, port):
     assert len(files) == len(clips)
     print("verified clips:", len(files), "decoded frames:", sum(map(decode, files)))
     server.start()
+    push_status(server)
     connection_details(server)
     server.stop()
     # Test the actual login response with the two browser-visible paths. The

@@ -1079,10 +1079,17 @@ async fn headers(req: Request, next: Next) -> Response {
     res
 }
 async fn push_info(State(a): State<App>, h: HeaderMap) -> Api {
+    let session = a.auth(&h)?;
+    let device = h.get("X-Push-Device").and_then(|v| v.to_str().ok());
+    require(device.is_none_or(valid_id))?;
+    let info = a
+        .push
+        .as_ref()
+        .ok_or(Code::SERVICE_UNAVAILABLE)?
+        .info(&session.name, device)
+        .await?;
     a.auth(&h)?;
-    Ok(Json(
-        a.push.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?.info(),
-    ))
+    Ok(Json(info))
 }
 async fn push_update(
     State(a): State<App>,

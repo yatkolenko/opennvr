@@ -192,8 +192,30 @@ impl Push {
         Ok(Self(inner))
     }
 
-    pub fn info(&self) -> Value {
-        json!({"key":public_key(&self.0.signing)})
+    pub async fn info(&self, user: &str, device: Option<&str>) -> Result<Value, Code> {
+        let owner = user.to_owned();
+        let device = device.map(str::to_owned);
+        // A save can hold the device list while flushing the encrypted file.
+        // Neither the DB lookup nor this lock may block a network worker.
+        self.0.blocking(move |inner| {
+            let identity = account(&inner.store, &owner, &[]).ok_or(Code::FORBIDDEN)?;
+            let devices = inner.devices.lock().unwrap();
+            let mut total = 0;
+            let mut apple = 0;
+            let mut registered = device.as_ref().map(|_| false);
+            for d in devices.iter().filter(|d| d.owner == owner && d.account == identity) {
+                total += 1;
+                if endpoint(&d.settings.subscription.endpoint)
+                    .is_some_and(|url| url.domain().is_some_and(|s| s.ends_with(".push.apple.com"))) {
+                    apple += 1;
+                }
+                if device.as_ref() == Some(&d.id) {
+                    registered = Some(true);
+                }
+            }
+            // These are stored subscriptions, never a delivery receipt.
+            Ok(json!({"key":public_key(&inner.signing),"total":total,"apple":apple,"registered":registered}))
+        }).await
     }
 
     pub fn revoke(&self, user: &str) -> Result<()> {
@@ -288,8 +310,8 @@ impl Push {
                     .await?;
                 match inner.send(&device, json!({"kind":"test"}), 30).await {
                     Delivery::Sent => Ok(json!({})),
-                    Delivery::Gone => Err(Code::NOT_FOUND),
-                    Delivery::Retry => Err(Code::SERVICE_UNAVAILABLE),
+                    Delivery::Gone => Err(Code::GONE),
+                    Delivery::Retry(status) => Err(status),
                 }
             }
         }
@@ -429,7 +451,7 @@ impl Inner {
         match valid {
             Ok(true) => {}
             Ok(false) => return Delivery::Gone,
-            Err(_) => return Delivery::Retry,
+            Err(_) => return Delivery::Retry(Code::SERVICE_UNAVAILABLE),
         }
         let subscription = &device.settings.subscription;
         let Some(url) = endpoint(&subscription.endpoint) else {
@@ -460,27 +482,59 @@ impl Inner {
             .body(payload)
             .send()
             .await;
-        match sent {
-            Ok(r) if r.status().is_success() => Delivery::Sent,
-            Ok(r) if matches!(r.status(), Code::GONE | Code::NOT_FOUND) => {
-                let owner = device.owner.clone();
-                let id = device.id.clone();
-                let _ = self
-                    .blocking(move |inner| {
-                        inner
-                            .remove(&owner, Some(&id))
-                            .map_err(|_| Code::SERVICE_UNAVAILABLE)
-                    })
-                    .await;
-                Delivery::Gone
-            }
-            _ => Delivery::Retry,
+        let delivery = match sent {
+            Ok(r) => Delivery::from_status(r.status()),
+            Err(_) => Delivery::Retry(Code::SERVICE_UNAVAILABLE),
+        };
+        if matches!(delivery, Delivery::Gone) {
+            let owner = device.owner.clone();
+            let id = device.id.clone();
+            let _ = self
+                .blocking(move |inner| {
+                    inner
+                        .remove(&owner, Some(&id))
+                        .map_err(|_| Code::SERVICE_UNAVAILABLE)
+                })
+                .await;
         }
+        delivery
     }
 }
 
 fn public_key(key: &SigningKey) -> String {
     B64.encode(key.verifying_key().to_encoded_point(false))
+}
+
+// RFC 8292 section 2.1 makes the operator contact optional. Never infer one
+// from a camera, the NAS address or the project maintainer's identity.
+fn valid_contact(contact: &str) -> bool {
+    if contact.len() > 512 || contact.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(url) = Url::parse(contact) else {
+        return false;
+    };
+    if url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let domain = match url.scheme() {
+        "https" if url.username().is_empty() && url.password().is_none() => url.domain(),
+        "mailto" if !url.has_host() => url
+            .path()
+            .split_once('@')
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(_, domain)| domain),
+        _ => None,
+    };
+    domain.is_some_and(|d| {
+        d.contains('.')
+            && d.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+    })
 }
 
 // RFC 8292. Deterministic ES256 and six-hour windows reuse the same token for
@@ -490,7 +544,7 @@ fn vapid(key: &SigningKey, url: &Url, seconds: i64) -> String {
     let mut claims =
         json!({"aud":url.origin().ascii_serialization(),"exp":(seconds / 21600 + 2)*21600});
     if let Ok(contact) = std::env::var("OPENNVR_PUSH_CONTACT")
-        && (contact.starts_with("mailto:") || contact.starts_with("https://"))
+        && valid_contact(&contact)
     {
         claims["sub"] = Value::String(contact);
     }
@@ -544,10 +598,25 @@ fn seal(
     Some(body)
 }
 
+#[derive(Debug, PartialEq)]
 enum Delivery {
     Sent,
     Gone,
-    Retry,
+    Retry(Code),
+}
+
+impl Delivery {
+    // Expose only fixed categories. Never forward a provider's error body,
+    // which can contain device identifiers or parts of the endpoint.
+    fn from_status(status: Code) -> Self {
+        match status {
+            s if s.is_success() => Self::Sent,
+            Code::GONE | Code::NOT_FOUND => Self::Gone,
+            Code::TOO_MANY_REQUESTS => Self::Retry(Code::TOO_MANY_REQUESTS),
+            s if s.is_client_error() => Self::Retry(Code::BAD_GATEWAY),
+            _ => Self::Retry(Code::SERVICE_UNAVAILABLE),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -642,7 +711,7 @@ impl Pending {
 #[derive(Default)]
 struct Queue {
     pending: HashMap<String, Pending>,
-    recent: HashMap<(String, String), Instant>,
+    recent: HashMap<String, HashMap<(String, String), Instant>>,
 }
 
 impl Queue {
@@ -655,23 +724,26 @@ impl Queue {
                     && d.settings.types.contains(&pending.first.kind)
             })
         });
+        // A camera's recent motion on another device must not suppress the
+        // first event after registration or the end of quiet hours.
         self.recent
-            .retain(|_, t| t.elapsed() < Duration::from_secs(30));
-        for n in notices {
-            let key = (n.camera.clone(), n.kind.clone());
-            if self.recent.contains_key(&key) {
-                continue;
-            }
-            self.recent.insert(key, Instant::now());
-            for device in devices {
-                let s = &device.settings;
+            .retain(|id, _| devices.iter().any(|d| d.id == *id));
+        for device in devices {
+            let s = &device.settings;
+            let recent = self.recent.entry(device.id.clone()).or_default();
+            recent.retain(|_, t| t.elapsed() < Duration::from_secs(30));
+            for n in &notices {
                 if n.start < device.since
                     || !s.cameras.contains(&n.camera)
                     || !s.types.contains(&n.kind)
-                    || s.quiet(n.start)
                 {
                     continue;
                 }
+                let key = (n.camera.clone(), n.kind.clone());
+                if recent.contains_key(&key) || s.quiet(n.start) {
+                    continue;
+                }
+                recent.insert(key, Instant::now());
                 self.pending
                     .entry(device.id.clone())
                     .and_modify(|p| p.count = p.count.saturating_add(1))
@@ -686,7 +758,7 @@ impl Queue {
     }
 
     fn complete(&mut self, id: &str, result: Delivery) {
-        if let Delivery::Retry = result {
+        if let Delivery::Retry(_) = result {
             if let Some(p) = self.pending.get_mut(id) {
                 let seconds = (5u64 << p.failures.min(4)).min(60);
                 p.due = Instant::now() + Duration::from_secs(seconds);
@@ -817,6 +889,44 @@ mod tests {
     }
 
     #[test]
+    fn provider_outcomes_distinguish_expired_subscriptions_from_request_errors() {
+        assert_eq!(Delivery::from_status(Code::CREATED), Delivery::Sent);
+        for code in [Code::NOT_FOUND, Code::GONE] {
+            assert_eq!(Delivery::from_status(code), Delivery::Gone);
+        }
+        for code in [Code::BAD_REQUEST, Code::UNAUTHORIZED, Code::FORBIDDEN] {
+            assert_eq!(
+                Delivery::from_status(code),
+                Delivery::Retry(Code::BAD_GATEWAY)
+            );
+        }
+        assert_eq!(
+            Delivery::from_status(Code::TOO_MANY_REQUESTS),
+            Delivery::Retry(Code::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            Delivery::from_status(Code::INTERNAL_SERVER_ERROR),
+            Delivery::Retry(Code::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn optional_contact_accepts_only_operator_contact_uris() {
+        assert!(valid_contact("https://example.invalid/contact"));
+        assert!(valid_contact("mailto:admin@example.invalid"));
+        for invalid in [
+            "mailto:",
+            "mailto:user@localhost",
+            "https://",
+            "https://localhost",
+            "https://user@example.invalid",
+            "https://example.invalid/?access=synthetic",
+        ] {
+            assert!(!valid_contact(invalid));
+        }
+    }
+
+    #[test]
     fn encrypted_record_matches_independent_crypto_implementation() {
         // SHA-256 reference computed separately with Node's createECDH,
         // hkdfSync and aes-128-gcm using these synthetic input bytes.
@@ -904,6 +1014,37 @@ mod tests {
     }
 
     #[test]
+    fn new_subscription_gets_its_first_event_during_another_devices_cooldown() {
+        let camera = id();
+        let mut devices = vec![Device {
+            id: id(),
+            owner: "first".into(),
+            account: String::new(),
+            since: 0,
+            settings: settings(&camera),
+        }];
+        let mut queue = Queue::default();
+        let mut event = Notice {
+            camera,
+            kind: "motion".into(),
+            start: 100,
+        };
+        queue.collect(&devices, vec![event.clone()]);
+        queue.complete(&devices[0].id, Delivery::Sent);
+        devices.push(Device {
+            id: id(),
+            since: 101,
+            ..devices[0].clone()
+        });
+        event.start = 102;
+        queue.collect(&devices, vec![event]);
+        assert_eq!(queue.pending.len(), 1);
+        assert!(queue.pending.contains_key(&devices[1].id));
+        queue.collect(&[], vec![]);
+        assert!(queue.pending.is_empty() && queue.recent.is_empty());
+    }
+
+    #[test]
     fn queue_groups_repeats_filters_cameras_and_summarizes_delays() {
         let camera = id();
         let devices = [Device {
@@ -943,7 +1084,7 @@ mod tests {
             queue.pending[key].message(30100).0,
             json!({"kind":"summary","count":1})
         );
-        queue.complete(key, Delivery::Retry);
+        queue.complete(key, Delivery::Retry(Code::SERVICE_UNAVAILABLE));
         assert!(queue.pending[key].due > Instant::now());
         queue.collect(
             &devices,
@@ -986,16 +1127,34 @@ mod tests {
             registered,
             push.update("reader", subscribe()).await.unwrap()
         );
+        let tracked = registered["id"].as_str().unwrap();
+        let info = push.info("reader", Some(tracked)).await.unwrap();
+        assert_eq!(info["registered"], true);
+        assert_eq!(info["total"], 1);
+        assert_eq!(info["apple"], 0);
+        assert_eq!(
+            push.info("reader", None).await.unwrap()["registered"],
+            Value::Null
+        );
         let raw = fs::read(db.root.join(REGISTRY)).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("fcm.googleapis.com"));
         let reloaded = Push(Arc::new(Inner::load(db.clone()).unwrap()));
-        assert_eq!(push.info(), reloaded.info());
+        assert_eq!(
+            push.info("reader", None).await,
+            reloaded.info("reader", None).await
+        );
         let key = registered["id"].as_str().unwrap();
         let unsubscribe = || Command::Unsubscribe { id: key.into() };
         assert_eq!(
             reloaded.update("other", unsubscribe()).await,
             Err(Code::NOT_FOUND)
         );
+        db.conn()
+            .execute("UPDATE users SET hash='replacement'", [])
+            .unwrap();
+        let summary = reloaded.info("reader", Some(tracked)).await.unwrap();
+        assert_eq!(summary["total"], 0);
+        assert_eq!(summary["registered"], false);
         db.conn()
             .execute("UPDATE users SET cameras='[]'", [])
             .unwrap();

@@ -155,7 +155,7 @@ function online(failed) {
   if (byId('network')) byId('network').hidden = !failed;
 }
 
-async function request(path, {body, binary, signal, timeout = 12000} = {}) {
+async function request(path, {body, binary, signal, pushDevice, timeout = 12000} = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const scope = session?.signal;
@@ -165,6 +165,7 @@ async function request(path, {body, binary, signal, timeout = 12000} = {}) {
   if (signal?.aborted || scope?.aborted) abort();
   try {
     const opts = {cache:'no-store', signal:controller.signal, redirect:'error'};
+    if (pushDevice) opts.headers = {'X-Push-Device':pushDevice};
     if (body != null) {
       opts.method = 'POST';
       opts.headers = {'Content-Type':'application/json'};
@@ -229,6 +230,8 @@ function clearSession() {
   screen?.abort();
   session?.abort();
   session = null;
+  clearTimeout(syncTimer);
+  confirmedDevice = null;
   document.querySelectorAll('dialog').forEach(x => x.close());
   app.replaceChildren();
   byId('toast').hidden = true;
@@ -925,7 +928,7 @@ function permissionHint() {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (!isSecureContext) return 'Для уведомлений откройте OpenNVR по HTTPS с действующим сертификатом.';
   if (ios && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches) {
-    return 'На iPhone и iPad откройте эту страницу в Safari. Нажмите «Поделиться» → «На экран Домой», добавьте OpenNVR и запустите его с иконки. В разделе «Уведомления» разрешите оповещения и включите доставку в фоне.';
+    return 'На iPhone и iPad откройте эту страницу в Safari. Нажмите «Поделиться» → «На экран Домой». Если есть переключатель «Открывать как веб-приложение», включите его. Запустите OpenNVR с экрана «Домой», войдите и откройте «Уведомления». Разрешите оповещения и нажмите «Включить в фоне».';
   }
   if (!canNotify()) return ios ? 'Для уведомлений нужна iOS или iPadOS 16.4 или новее. Запустите OpenNVR с экрана «Домой».'
     : 'В этом браузере уведомления недоступны. Вы можете просматривать события в журнале.';
@@ -949,7 +952,11 @@ function canPush() {
   return canNotify() && 'serviceWorker' in navigator && 'PushManager' in window;
 }
 async function registration() {
-  const reg = await navigator.serviceWorker.getRegistration();
+  let reg = await navigator.serviceWorker.getRegistration();
+  // On the first Home Screen launch registration can still be installing.
+  if (!reg?.active) reg = await Promise.race([
+    navigator.serviceWorker.ready, new Promise(resolve => setTimeout(resolve, 4000)),
+  ]);
   if (!reg?.active || reg.scope !== new URL('./', location.href).href)
     throw new Error('Веб-приложение ещё не готово. Перезагрузите страницу.');
   return reg.pushManager;
@@ -957,20 +964,34 @@ async function registration() {
 function saveAlerts(patch) {
   preference('alerts', {...(state.prefs.alerts || {}), ...patch});
 }
+let syncTimer, confirmedDevice, pushRevision = 0;
+function backgroundActive() {
+  return Boolean(confirmedDevice && confirmedDevice === state.prefs.alerts?.device);
+}
+function pushKey(key) {
+  return Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+}
 // Load the key in advance so the tap itself calls PushManager.subscribe().
 // Safari can lose the user gesture if it has to wait for a network request.
-async function preparePush(signal) {
+async function preparePush(signal, info) {
   const manager = await registration();
-  const {key} = await request('push', {signal});
-  const bytes = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+  const {key} = info || await request('push', {signal});
+  const bytes = pushKey(key);
+  // A previous account, a revoked endpoint or a rotated VAPID key can
+  // otherwise cause subscribe() to return the same unusable subscription.
+  const old = await manager.getSubscription();
+  if (old && !signal.aborted && !state.prefs.alerts?.device) await old.unsubscribe();
   return () => manager.subscribe({userVisibleOnly:true, applicationServerKey:bytes});
 }
 async function subscribe(pending) {
   const scope = session.signal;
+  const revision = pushRevision;
+  const previous = state.prefs.alerts?.device;
+  const current = () => !scope.aborted && revision === pushRevision && previous === state.prefs.alerts?.device;
   const subscription = pending ? await pending : await (await registration()).getSubscription();
-  if (scope.aborted) return;
+  if (!current()) return;
   if (!subscription) {
-    saveAlerts({device:null});
+    await disableAlerts(true);
     throw new Error('Включите фоновую доставку ещё раз.');
   }
   const cfg = state.prefs.alerts || {};
@@ -980,10 +1001,15 @@ async function subscribe(pending) {
     action:'subscribe', subscription:subscription.toJSON(), cameras,
     types:cfg.types || defaultTypes, start:quiet ? cfg.start : '', end:quiet ? cfg.end : '', zone,
   });
-  if (!scope.aborted) saveAlerts({enabled:true, device:id});
+  if (current()) {
+    saveAlerts({enabled:true, device:id});
+    confirmedDevice = id;
+    view?.subscription?.();
+  }
 }
-let syncTimer;
 function syncAlerts(revoked = false) {
+  if (revoked) confirmedDevice = null;
+  else if (!backgroundActive()) return;
   if (revoked && state.prefs.alerts?.device && !canPush()) saveAlerts({device:null});
   if (!state.prefs.alerts?.device || !canPush()) return;
   const {signal} = session;
@@ -993,15 +1019,16 @@ function syncAlerts(revoked = false) {
     try { await subscribe(); }
     catch {
       if (signal.aborted) return;
-      if (revoked) {
-        saveAlerts({device:null});
-        if (state.section === 'alerts') render();
-      }
+      confirmedDevice = null;
+      if (revoked) saveAlerts({device:null});
+      if (state.section === 'alerts' && !state.prefs.alerts?.device) render();
+      else view?.subscription?.();
       toast('Сервер не подтвердил настройки фоновой доставки');
     }
   }, 450);
 }
-async function disableAlerts() {
+async function disableAlerts(keepLocal = false) {
+  pushRevision++;
   clearTimeout(syncTimer);
   const scope = session.signal;
   const id = state.prefs.alerts?.device;
@@ -1009,34 +1036,67 @@ async function disableAlerts() {
     try { await post('push', {action:'unsubscribe',id}); }
     catch (e) { if (e.status !== 404) throw e; }
     if (!scope.aborted && canPush()) {
-      const manager = await registration();
-      const sub = await manager.getSubscription();
-      if (sub) await sub.unsubscribe();
+      try {
+        const manager = await registration();
+        const sub = await manager.getSubscription();
+        if (sub && !scope.aborted) await sub.unsubscribe();
+      } catch {
+        // The server already removed the endpoint. preparePush retries the
+        // local cleanup before the next registration gesture.
+      }
     }
   }
-  if (!scope.aborted) saveAlerts({enabled:false,device:null});
+  if (!scope.aborted) {
+    confirmedDevice = null;
+    saveAlerts({enabled:keepLocal,device:null});
+  }
 }
-async function checkDevice() {
-  if (!canPush()) return;
-  const {signal} = session;
-  try {
-    const manager = await registration();
-    const sub = await manager.getSubscription();
+async function checkDevice(signal, showCounts) {
+  const device = state.prefs.alerts?.device;
+  const revision = pushRevision;
+  const current = () => !signal.aborted && revision === pushRevision && device === state.prefs.alerts?.device;
+  const info = (device || showCounts) && await request('push', {signal, pushDevice:device});
+  if (!current()) return;
+  showCounts?.(info);
+  if (!canPush() || (!device && showCounts && state.prefs.alerts?.enabled)) return;
+  const manager = await registration();
+  const sub = await manager.getSubscription();
+  if (!current()) return;
+  if (!device) {
+    // One browser subscription per service worker scope. Do not retain the
+    // previous account's feed after signing in to a different account.
+    if (sub) await sub.unsubscribe();
+    return;
+  }
+  const previous = sub?.options?.applicationServerKey;
+  const bytes = pushKey(info.key);
+  const sameKey = !previous || (previous.byteLength === bytes.length &&
+    new Uint8Array(previous).every((v, i) => v === bytes[i]));
+  if (!sub || !sameKey || info.registered === false) {
+    await disableAlerts(true);
     if (signal.aborted) return;
-    // The browser has one subscription per service worker scope. Changing the
-    // local account must not leave the previous account's feed on screen.
-    if (sub && !state.prefs.alerts?.device) await sub.unsubscribe();
-    else if (!sub && state.prefs.alerts?.device) {
-      saveAlerts({device:null});
-      if (state.section === 'alerts') render();
-    } else if (sub && state.prefs.alerts?.device && permitted() && byId('view')) syncAlerts();
+    if (state.section === 'alerts') render();
+    toast('Подписка устарела. Включите доставку в фоне заново.');
+    return;
+  }
+  if (info.registered && permitted()) {
+    const first = !backgroundActive();
+    confirmedDevice = device;
+    if (first && byId('view')) syncAlerts();
+  } else confirmedDevice = null;
+  view?.subscription?.();
+}
+async function restorePush(signal) {
+  if (!canPush()) return;
+  try {
+    await checkDevice(signal);
   } catch { /* Local notifications remain available without a service worker. */ }
 }
 function alertsView({root, signal}) {
   const cfg = state.prefs.alerts || {}, opts = [{motion:'Движение'}, {offline:'Нет связи',stalled:'Кадр застыл'},
     {online:'Связь восстановлена'}, {storage:'Ошибка записи',auth:'Отказ в доступе'}];
-  const set = patch => { saveAlerts(patch); syncAlerts(); };
-  const cams = new Set(cfg.cameras ?? state.cameras.map(x => x.id));
+  const set = patch => { saveAlerts(patch); showFilters(); syncAlerts(); };
+  const cams = new Set(state.cameras.map(x => x.id).filter(id => !cfg.cameras || cfg.cameras.includes(id)));
   const types = new Set(cfg.types ?? opts.flatMap(x => Object.keys(x)));
   const start = input('time', {value:cfg.start || '', 'aria-label':'Начало тихих часов'});
   const end = input('time', {value:cfg.end || '', 'aria-label':'Конец тихих часов'});
@@ -1046,15 +1106,33 @@ function alertsView({root, signal}) {
   const hint = permissionHint();
   const canEnable = enabled && !cfg.device && canPush() && !hint;
   const warning = el('p', {class:'warning', role:'status'}, hint);
+  const status = el('p', {}, enabled && cfg.device ? 'Проверяем подписку…' : '');
+  const counts = el('small', {}, 'Проверяем подписки аккаунта…');
+  const filters = el('small', {class:'warning', role:'status'});
+  function showFilters() {
+    filters.textContent = !cams.size || !types.size ?
+      'События не будут приходить. Выберите хотя бы одну камеру и один тип события.' :
+      Boolean(start.value) !== Boolean(end.value) ? 'Для тихих часов укажите оба значения времени.' : '';
+  }
+  function subscription() {
+    status.textContent = !enabled ? 'Оповещения выключены.' :
+      backgroundActive() ? 'Подписка на этом устройстве подтверждена сервером и сохранится после выхода из аккаунта.' :
+      cfg.device ? 'Фоновая подписка не подтверждена. Пока панель открыта, оповещения работают локально.' :
+      'Оповещения приходят, пока панель открыта и видна.';
+  }
+  if (!cfg.device || !enabled) subscription();
+  showFilters();
   const permission = canNotify() && Notification.permission;
   let requesting = false;
   function checkPermission() {
-    if (!document.hidden && !requesting && permission !== (canNotify() && Notification.permission)) render();
+    if (document.hidden || requesting) return;
+    if (permission !== (canNotify() && Notification.permission)) render();
+    else inspect();
   }
   window.addEventListener('focus', checkPermission, {signal});
   document.addEventListener('visibilitychange', checkPermission, {signal});
   const activate = btn(enabled || cfg.device ? 'Отключить оповещения' : 'Включить оповещения', async () => {
-    activate.disabled = requesting = true;
+    activate.disabled = test.disabled = requesting = true;
     try {
       if (enabled || cfg.device) await disableAlerts();
       else {
@@ -1068,13 +1146,13 @@ function alertsView({root, signal}) {
       }
       if (!signal.aborted) render();
     } catch { warning.textContent = permissionHint() || 'Не удалось изменить настройку. Попробуйте ещё раз.'; }
-    finally { activate.disabled = requesting = false; }
+    finally { activate.disabled = test.disabled = requesting = false; }
   }, 'alerts', enabled ? '' : 'primary');
   activate.disabled = Boolean(hint && !cfg.device && !enabled);
   let startPush;
   const background = btn('Включить в фоне', async () => {
     if (!startPush) { prepare(); return; }
-    activate.disabled = background.disabled = test.disabled = true;
+    activate.disabled = background.disabled = test.disabled = requesting = true;
     warning.textContent = '';
     try {
       await subscribe(startPush());
@@ -1083,17 +1161,18 @@ function alertsView({root, signal}) {
         toast('Фоновая доставка включена. Нажмите «Проверить доставку».');
       }
     } catch (e) {
-      warning.textContent = permissionHint() || (e.status === 503 ?
+      warning.textContent = permissionHint() || (e.status === 429 ?
+        'Достигнут лимит подписок. Отключите уведомления на неиспользуемом устройстве.' : e.status === 503 ?
         'На сервере недоступна фоновая доставка. Повторите попытку позже.' :
         'Не удалось включить фоновую доставку. Проверьте подключение к интернету и разрешения.');
-    } finally { activate.disabled = background.disabled = test.disabled = false; }
+    } finally { activate.disabled = background.disabled = test.disabled = requesting = false; }
   }, null, 'primary');
-  async function prepare() {
+  async function prepare(info) {
     background.disabled = true;
     background.textContent = 'Подключение…';
     warning.textContent = '';
     try {
-      startPush = await preparePush(signal);
+      startPush = await preparePush(signal, info);
       background.textContent = 'Включить в фоне';
     } catch (e) {
       background.textContent = 'Повторить подключение';
@@ -1103,33 +1182,56 @@ function alertsView({root, signal}) {
   }
   const test = btn(cfg.device ? 'Проверить доставку' : 'Проверить на устройстве', async () => {
     warning.textContent = '';
-    test.disabled = true;
+    activate.disabled = test.disabled = requesting = true;
     try {
       if (cfg.device) {
         await post('push',{action:'test',id:state.prefs.alerts.device});
-        toast('Тест отправлен. Проверьте уведомления на устройстве.');
+        if (!signal.aborted) toast('Служба push приняла тест. Проверьте уведомления на устройстве.');
       } else await notify('OpenNVR', {body:'Проверка уведомлений'});
     } catch (e) {
       if (signal.aborted) return;
-      if (e.status === 404) {
+      if (e.status === 404 || e.status === 410) {
         try {
-          await subscribe();
-          if (!signal.aborted) toast('Подписка обновлена. Повторите проверку.');
-        } catch {
+          await disableAlerts(true);
           if (!signal.aborted) {
-            saveAlerts({device:null});
             render();
             toast('Подписка устарела. Включите доставку в фоне заново.');
           }
+        } catch {
+          warning.textContent = 'Подписка устарела. Отключите оповещения и подключите их заново.';
         }
         return;
       }
       warning.textContent = permissionHint() || (e.status === 429 ? 'Подождите немного и повторите проверку.' :
-        e.status === 503 ? 'Сервер не смог отправить тест. Проверьте доступ сервера к интернету.' :
+        e.status === 502 ? 'Служба push отклонила запрос. Проверьте время на сервере и настройки VAPID.' :
+        e.status === 503 ? 'Служба push временно недоступна. Проверьте доступ сервера к интернету.' :
         'Не удалось показать уведомление. Проверьте разрешения.');
-    } finally { test.disabled = false; }
+    } finally { activate.disabled = test.disabled = requesting = false; }
   });
-  if (canEnable) prepare();
+  let inspecting = false;
+  async function inspect() {
+    if (inspecting || signal.aborted) return;
+    inspecting = true;
+    if (canEnable) background.disabled = true;
+    try {
+      await checkDevice(signal, info => {
+        counts.textContent = Number.isSafeInteger(info.total) ?
+          'Подписки аккаунта на сервере — ' + info.total + ', через Apple — ' + info.apple + ' (iPhone, iPad или Mac).' : '';
+        if (canEnable) prepare(info);
+      });
+      if (!signal.aborted) subscription();
+    } catch {
+      if (signal.aborted) return;
+      confirmedDevice = null;
+      counts.textContent = 'Не удалось проверить подписки аккаунта.';
+      if (canEnable) {
+        background.textContent = 'Повторить подключение';
+        background.disabled = false;
+      }
+      subscription();
+    } finally { inspecting = false; }
+  }
+  inspect();
 
   const choices = opts.map(option => {
     const keys = Object.keys(option);
@@ -1141,15 +1243,13 @@ function alertsView({root, signal}) {
       set({types:[...types]});
     });
   });
-  const status = !enabled ? 'Оповещения выключены.' :
-    cfg.device ? 'Фоновая доставка включена и продолжит работать после выхода из аккаунта.' :
-    'Оповещения приходят, пока панель открыта и видна.';
   const settings = el('section', {class:'card stack alert-settings'},
-    el('h2', {}, 'На этом устройстве'), el('p', {}, status),
+    el('h2', {}, 'На этом устройстве'), status, counts,
     !enabled && !hint && canPush() && el('small', {}, 'Сначала разрешите оповещения. Затем нажмите «Включить в фоне», чтобы получать их при закрытой панели.'),
     canEnable && el('small', {}, 'Для фоновой доставки нужен интернет. Служба браузера получает зашифрованные уведомления без фотографий.'),
     enabled && !cfg.device && !canPush() && el('small', {}, 'В этом браузере нет поддержки фоновой доставки.'),
     el('div', {class:'row wrap'}, canEnable && background, enabled && test, activate), warning,
+    filters,
     el('fieldset', {}, el('legend', {}, 'Типы событий'), choices),
     el('fieldset', {}, el('legend', {}, 'Камеры'), ordered().map(c => check(c.name, cams.has(c.id), e => {
       if (e.target.checked) cams.add(c.id);
@@ -1169,13 +1269,13 @@ function alertsView({root, signal}) {
   }
   if (latest) alerts(latest);
   else feed.append(el('p', {}, 'Загрузка…'));
-  return {alerts, alertsFailed() { feed.replaceChildren(el('p',{class:'error'},'Не удалось загрузить уведомления')); }};
+  return {alerts, subscription, alertsFailed() { feed.replaceChildren(el('p',{class:'error'},'Не удалось загрузить уведомления')); }};
 }
 
 let latest, lastPoll;
 async function pollAlerts(signal) {
   const cfg = state.prefs.alerts || {};
-  if (state.section !== 'alerts' && (cfg.device || !cfg.enabled || !permitted())) return;
+  if (state.section !== 'alerts' && (backgroundActive() || !cfg.enabled || !permitted())) return;
   let events;
   try { events = await request('notifications', {signal}); }
   catch {
@@ -1189,13 +1289,13 @@ async function pollAlerts(signal) {
   view?.alerts?.(events);
   const hm = time(now).slice(0,5);
   const {start, end} = cfg;
-  if (!prior || cfg.device || !cfg.enabled || !permitted() || document.hidden ||
+  if (!prior || backgroundActive() || !cfg.enabled || !permitted() || document.hidden ||
       (start && end && (start < end ? hm >= start && hm < end : start !== end && (hm >= start || hm < end)))) return;
   const fresh = [];
   for (const e of events) {
     if (cfg.cameras && !cfg.cameras.includes(e.camera)) continue;
     const old = prior.find(p => p.id === e.id);
-    const restored = old && !old.end && e.end && ['offline','stalled'].includes(e.kind);
+    const restored = old && !old.end && e.end && ['offline','stalled','auth'].includes(e.kind);
     const kind = restored ? 'online' : e.kind;
     if ((old && !restored) || (cfg.types ? !cfg.types.includes(kind) : !defaultTypes.includes(kind))) continue;
     fresh.push({...e, kind, start:restored ? e.end : e.start});
@@ -1274,7 +1374,7 @@ async function start(auth) {
   }, {signal});
   app.append(empty('Загрузка камер…'));
   await refresh();
-  if (!signal.aborted) checkDevice();
+  if (!signal.aborted && state.section !== 'alerts') restorePush(signal);
 }
 async function boot() {
   window.removeEventListener('online', boot);

@@ -29,14 +29,20 @@ def push_controls(page):
                 return permission = 'granted';
             }
         };
-        let sub;
+        let sub, sequence = 0;
+        window.registered = null;
+        window.testStatus = 200;
+        window.infoStatus = 200;
+        window.serverKey = 'AAAA';
+        window.expired = 0;
         navigator.serviceWorker.getRegistration = async () => ({
             active: true, scope: new URL('./', location.href).href,
             pushManager: {
                 getSubscription: async () => sub,
-                subscribe() {
+                subscribe(options) {
                     if (window.event?.type !== 'click' || permission !== 'granted') throw Error();
-                    sub = {toJSON: () => ({}), unsubscribe: () => { sub = null; }};
+                    if (sub) throw Error('Stale browser subscription');
+                    sub = {options, toJSON: () => ({}), unsubscribe: () => { sub = null; window.expired++; }};
                     return Promise.resolve(sub);
                 }
             }
@@ -45,10 +51,26 @@ def push_controls(page):
         window.actions = [];
         window.fetch = (url, opts) => {
             if (typeof url !== 'string' || !url.endsWith('/api/push')) return original(url, opts);
-            if (!opts.body) return Promise.resolve(Response.json({key:'AAAA'}));
-            const {action} = JSON.parse(opts.body);
+            if (!opts.body) {
+                if (window.infoStatus !== 200) return Promise.resolve(new Response(null, {status:window.infoStatus}));
+                const id = opts.headers?.['X-Push-Device'];
+                const count = Number(Boolean(window.registered));
+                return Promise.resolve(Response.json({
+                    key:window.serverKey, total:count, apple:count, registered:id ? window.registered === id : null,
+                }));
+            }
+            const {action, id} = JSON.parse(opts.body);
             actions.push(action);
-            return Promise.resolve(Response.json({id:'simulated'}));
+            if (action === 'subscribe') window.registered = 'simulated' + (++sequence);
+            if (action === 'test' && window.testStatus !== 200) {
+                if (window.testStatus === 410) window.registered = null;
+                return Promise.resolve(new Response(null, {status:window.testStatus}));
+            }
+            if (action === 'unsubscribe') {
+                if (window.registered !== id) return Promise.resolve(new Response(null, {status:404}));
+                window.registered = null;
+            }
+            return Promise.resolve(Response.json({id:window.registered}));
         };
     """)
     page.goto(page.url.split("#")[0] + "#alerts")
@@ -58,11 +80,45 @@ def push_controls(page):
     page.evaluate("window.standalone = true")
     page.click("#tab-alerts")
     page.get_by_text("Включить оповещения", exact=True).click()
-    page.get_by_text("Включить в фоне", exact=True).click()
-    page.get_by_text("Проверить доставку", exact=True).click()
+    enable = page.get_by_text("Включить в фоне", exact=True)
+    test = page.get_by_text("Проверить доставку", exact=True)
+    enable.click()
+    page.wait_for_selector('.alert-settings:has-text("через Apple — 1")')
+    page.wait_for_selector('.alert-settings:has-text("подтверждена сервером")')
+    page.evaluate("window.infoStatus = 503")
+    page.click("#tab-alerts")
+    page.wait_for_selector('.alert-settings:has-text("Фоновая подписка не подтверждена")')
+    page.evaluate("window.infoStatus = 200")
+    page.evaluate("window.testStatus = 502")
+    test.click()
+    page.wait_for_selector('.alert-settings:has-text("отклонила запрос")')
+    page.evaluate("window.testStatus = 410")
+    test.click()
+    enable.wait_for()
+    assert page.evaluate("window.expired") == 1
+    assert page.evaluate("window.actions") == ["subscribe", "test", "test", "unsubscribe"]
+    # Rotating the application key also requires a fresh browser subscription.
+    enable.click()
+    test.wait_for()
+    page.evaluate("window.serverKey = 'AQID'")
+    page.click("#tab-alerts")
+    enable.wait_for()
+    assert page.evaluate("window.expired") == 2
+    enable.click()
+    test.wait_for()
+    # The server may revoke a registration while the web app is suspended.
+    page.evaluate("window.registered = null")
+    page.click("#tab-alerts")
+    enable.wait_for()
+    assert page.evaluate("window.expired") == 3
+    enable.click()
+    test.wait_for()
+    page.evaluate("window.testStatus = 200")
+    test.click()
+    page.wait_for_selector('#toast:has-text("Служба push приняла тест")')
     page.get_by_text("Отключить оповещения", exact=True).click()
     page.wait_for_selector('.alert-settings:has-text("Оповещения выключены")')
-    assert page.evaluate("window.actions") == ["subscribe", "test", "unsubscribe"]
+    assert page.evaluate("window.actions.slice(-3)") == ["subscribe", "test", "unsubscribe"]
 
 
 def exercise(browser, root, port):
