@@ -20,16 +20,18 @@ The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture
 | Repeated motion | In a separate test, the main stream sent a keyframe every 10 seconds. Two events ended before the second keyframe. Before the fix, the second event had no video. After the fix, both event markers opened frames from the same clip, and FFmpeg decoded all 100 frames. |
 | Free space reserve | The test set the free space threshold above the available capacity. Recording paused and left no empty files in the directory. Recording resumed 5.8 seconds after the test lowered the threshold. FFmpeg read 19 frames. This test does not simulate a physical drive failure. |
 | Browser | In Chrome, the test opened the local live stream, resumed playback after a disconnect, played an archived clip and changed both playback speed and clip protection. Tests also covered detection zones, signing in again, the offline app shell and viewport sizes of 320 × 640, 390 × 844, 844 × 390 and 1360 × 820. |
-| Notifications | Tests with synthetic keys covered encryption, signing, filters, permissions, quiet hours and summaries of stale events. A browser test with a mock service verified that users could subscribe and unsubscribe. The tests did not measure external delivery. |
+| Notifications | Tests with synthetic keys covered encryption, signing, filters, permissions, quiet hours and summaries of stale events. HTTP tests checked subscription counts and isolation between accounts. A browser with a simulated push service exercised subscription, expired endpoints, key changes, provider errors and cancellation. The tests did not measure external delivery. |
 | Installation | Tests in isolated directories checked the contents of the SPK, handling of a missing volume and automatic restart after the child process exited. They also verified that a second instance could not start, the service shut down and data survived a simulated version change. |
 
 ## Account and archive checks
 
 The account tests use temporary data and separate browser sessions. They cover ownership transfer, conflicting edits, password changes, session revocation and concurrent attempts to remove the last owner. The service uses the existing role column. It keeps edit tokens in memory, so a form opened before a restart needs to reload the account list.
 
-The archive test records a synthetic counter, reuses its MP4 files at controlled times and exercises the embedded dashboard in Chrome. It covers shared seeking, playback across file boundaries, gaps, layout changes, timeline gestures and snapshot fallback. This measures browser behavior with local fixtures. The number of simultaneous streams a phone can decode depends on the device, codec and resolution.
+The archive test records a synthetic counter, reuses its MP4 files at controlled times and exercises the embedded dashboard in Chrome. It checks decoded playback at 16×, 20× and 30×, including a simulated rate rejection. The single-camera checks exercise jumping to the next file and stopping on the final frame. A ten-camera selection verifies that the last page still uses the shared playback clock when only one tile is visible. The number of simultaneous streams a phone can decode depends on the device, codec and resolution.
 
 Motion tests compare synthetic scenes with a global brightness shift, local movement, stationary regions and both changes at once. The recorder estimates a shift only if at least 70% of the samples move in the same direction by eight or more luminance levels and over half the samples fall within 14 levels of the median change. It counts only pixels that exceed the change threshold before and after compensation. The tests do not establish a false alarm rate for a specific camera.
+
+The optional per-camera filter runs when at least 90% of the 160 by 120 samples brighten or darken together by at least eight levels. It checks the median change in each 20 by 20 block. A block qualifies if the median has the same direction and a magnitude of at least eight, and more than half of the changes are within 14 levels of it. The detector ignores differences within 24 levels of that local median. The test checks a nonuniform flash, an object moving during the flash and a change confined to one zone.
 
 ## Slow storage
 
@@ -60,5 +62,7 @@ Tests have yet to cover 72 hours of continuous operation under the target load, 
 | OpenNVR service on the NAS and in the test environment | Each instance owns its SQLite database. The service applies migrations 001 and 002 to each new database. When upgrading from version 1, migration 002 adds `cameras.quota` and `cameras.used`, both in bytes. Existing usage comes from `clips`. The service refuses to open an unknown schema version. |
 | Browser and PWA | Both use the API. Neither keeps a local copy of the tables or participates in replication. |
 | Other applications and clients | OpenNVR leaves existing recorder databases unchanged. The project has no external replicas or local Designer database. |
+
+The optional `local_exposure` flag lives inside the existing camera JSON. Older records default to false. An edit that omits the flag preserves its current value. The `detector_fallback` incident uses the existing text field for event types. Neither addition changes the SQLite schema. Older clips are not relabeled.
 
 Before upgrading schema version 1, the service creates a private copy of the index named `index.v1.sqlite` and checks its integrity. The copy contains neither video nor the device key. Restoring an instance requires a consistent copy of the entire data directory made while the service is stopped. The device key is required to decrypt connection settings and subscriptions. Keep secrets and backups outside the source tree.
