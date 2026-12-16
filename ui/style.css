@@ -286,6 +286,83 @@ dialog > .row { margin-bottom: 16px }
 .camera-tools small { color: var(--ink); font-variant-numeric: tabular-nums }
 .camera-tools .row { gap: 8px }
 .quota-settings { display: grid; gap: 10px }
+.camera-dialog {
+  width: min(1024px, calc(100vw - 32px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  padding: 18px 26px 0;
+  max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overscroll-behavior: contain;
+  scroll-padding: 12px 0 90px;
+}
+.camera-dialog > .row { margin-bottom: 12px }
+.camera-basics,.camera-columns { display: grid; gap: 26px }
+.camera-basics { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) auto; align-items: end }
+.camera-columns { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start }
+.camera-dialog :is(.field,.stack,.check,.pair,.camera-columns > *,.connection-line > *) { min-width: 0 }
+.camera-dialog :is(.stack,.pair) { gap: 12px }
+.camera-dialog form { gap: 18px }
+.camera-dialog .quota-settings { gap: 5px }
+.camera-dialog .stack .field { gap: 5px }
+.camera-connection { border-top: 1px solid var(--edge) }
+.camera-connection > .row { min-height: 48px; gap: 6px }
+.connection-state { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px }
+.connection-state::before { content: ""; width: 7px; height: 7px; flex: none; background: currentColor; border-radius: 50% }
+.connection-state.connected { color: var(--teal) }
+.connection-summary { display: grid; gap: 14px; padding: 16px 18px; border: 1px solid var(--edge); border-radius: 12px; background: #10171e }
+.connection-line { display: flex; align-items: start; gap: 14px; font-variant-numeric: tabular-nums }
+.connection-line + .connection-line { border-top: 1px solid var(--edge); padding-top: 14px }
+.connection-line .glyph { margin-top: 3px; color: var(--muted) }
+.connection-line strong { display: block; margin: 3px 0; font-weight: 560 }
+.connection-line small:empty { display: none }
+.connection-fields .check { min-height: 44px; margin-block: -6px }
+.connection-fields input::placeholder { color: var(--muted); opacity: 1 }
+.camera-actions {
+  position: sticky; bottom: 0; background: var(--surface); z-index: 1;
+  border-top: 1px solid var(--edge); padding: 14px 0 18px;
+  display: flex; justify-content: flex-end; gap: 10px;
+}
+.camera-actions button { min-width: 120px }
+.camera-dialog .error:not(:empty) { scroll-margin-bottom: 86px }
+@media (min-width: 860px) and (max-height: 800px) {
+  .camera-dialog { padding-top: 12px }
+  .camera-dialog > .row { margin-bottom: 6px }
+  .camera-dialog form { gap: 12px }
+  .camera-dialog :is(.stack,.pair) { gap: 9px }
+  .camera-actions { padding: 10px 0 12px }
+  .camera-dialog .connection-fields { gap: 8px }
+  .camera-dialog .connection-fields .field { gap: 3px }
+  .camera-dialog .connection-fields .check { margin-block: -8px }
+}
+@media (min-width: 860px) and (max-height: 740px) {
+  .camera-dialog { max-height: calc(100dvh - 16px); padding-top: 8px }
+  .camera-dialog > .row { margin-bottom: 4px }
+  .camera-dialog form { gap: 10px }
+  .camera-actions { padding: 8px 0 }
+}
+@media (max-width: 859px) {
+  .camera-dialog { padding: 12px 16px 0; width: min(680px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right))) }
+  .camera-columns { grid-template-columns: minmax(0,1fr); gap: 16px }
+  .camera-basics { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 14px }
+  .camera-basics .check { grid-column: 1 / -1 }
+  .camera-dialog form { gap: 10px }
+  .connection-summary { padding: 12px; gap: 10px }
+  .connection-line + .connection-line { padding-top: 10px }
+  .camera-actions { padding: 10px 0 12px }
+}
+@media (max-width: 540px) {
+  .camera-basics, .camera-dialog .connection-fields .pair { grid-template-columns: minmax(0,1fr) }
+  .camera-dialog > .row { margin-bottom: 6px }
+  .camera-dialog .camera-basics { gap: 7px }
+  .camera-dialog .camera-columns { gap: 8px }
+  .camera-dialog .connection-summary { gap: 8px }
+  .camera-dialog .connection-line + .connection-line { padding-top: 8px }
+  .camera-dialog .connection-line strong { margin-block: 1px }
+  .camera-dialog summary { padding-block: 11px }
+  .camera-actions button { flex: 1 1 0; min-width: 0; padding-inline: 8px }
+  .camera-actions button.primary { flex-grow: 1.5 }
+  .camera-dialog .camera-connection > .row { padding: 8px 0 }
+  .camera-dialog .connection-line { gap: 10px }
+  .camera-dialog .connection-line .glyph { width: 18px }
+}
 .storage-note { margin-bottom: 16px }
 .total-storage { gap: 12px }
 .total-storage progress { display: block }

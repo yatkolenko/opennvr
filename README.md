@@ -38,6 +38,8 @@ Each user can change their password in **System → Profile**. Enter the current
 
 Owners manage accounts under **System → Users**. A viewer can see selected cameras or all current cameras. Only **Full access** grants ownership, including control over accounts and future cameras. Confirm ownership changes with your own password.
 
+To inspect an existing camera, go to **System → Cameras** and select its pencil icon. Owners can see each stream's host and port, the format of the received video and whether credentials are configured. OpenNVR keeps URL paths, query strings, usernames and passwords on the recorder. Select **Change connection** only to replace a setting. Enter the full RTSP URL for each stream you want to replace. Leaving a field blank preserves its current value. Use the explicit removal controls to disable the second stream or clear credentials.
+
 To transfer ownership, create or promote a second owner and verify that account in a separate browser session. Then remove the original account or change its role. The service rejects attempts to delete or demote the last owner. Changing another user's password or access ends their sessions and revokes their subscriptions. Recordings stay with the recorder.
 
 ## Reviewing video
@@ -77,6 +79,7 @@ python3 tests/reserve.py
 python3 tests/panel.py
 python3 tests/accounts.py
 python3 tests/account_panel.py
+python3 tests/camera_panel.py
 python3 tests/archive_panel.py
 python3 packaging/test_package.py -v
 ```

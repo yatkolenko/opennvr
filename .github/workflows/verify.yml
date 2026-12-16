@@ -40,6 +40,7 @@ jobs:
           python3 tests/panel.py
           python3 tests/accounts.py
           python3 tests/account_panel.py
+          python3 tests/camera_panel.py
           python3 tests/archive_panel.py
           python3 packaging/test_package.py -v
       - name: Verify the optional HEVC decoder and recording path

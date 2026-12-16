@@ -420,7 +420,97 @@ function cameraCredentials(existing, signal) {
     if (name.value) data.username = name.value;
     if (password.value) data.password = password.value;
   }
-  return {access:field('Доступ к камере', access), section, apply};
+  return {access:field('Доступ к камере', access), section, apply,
+    cancel() { access.value = 'keep'; reset(); }};
+}
+
+const cameraUpdates = new EventTarget();
+function cameraConnection(camera, signal) {
+  const existing = Boolean(camera);
+  const options = {...cameraField, placeholder:existing ? 'Оставить текущий адрес' : 'Полный адрес RTSP'};
+  const url = input('url', {...options, required:!existing});
+  const sub = input('url', options);
+  const credentials = cameraCredentials(existing,signal);
+  const clearSub = check('Отключить второй поток', false, e => { sub.disabled = e.target.checked; });
+  const editor = el('div', {class:'stack connection-fields', hidden:existing},
+    field('Основной поток RTSP', url), field('Второй поток для анализа', sub),
+    existing && clearSub, credentials.access, credentials.section,
+    el('small', {}, existing ? 'Заполните только те поля, которые хотите заменить. Укажите полный адрес RTSP без логина и пароля.' :
+      'Укажите адрес RTSP без логина и пароля. Если второй поток не задан, для анализа используется основной.'));
+  const heading = el('div', {class:'row between wrap'}, el('strong', {}, 'Подключение'));
+  const root = el('section', {class:'camera-connection'}, heading, editor);
+  if (existing) {
+    const summary = el('div', {class:'connection-summary'});
+    const stateLabel = el('span', {class:'connection-state'});
+    const mainFormat = el('small'), secondaryFormat = el('small');
+    function update() {
+      const current = cameraById(camera.id) || camera;
+      stateLabel.textContent = status(current) +
+        (!state.offline && current.last_frame && current.status === 'online' ? ' · кадр ' + time(current.last_frame) : '');
+      stateLabel.classList.toggle('connected', !state.offline && current.status === 'online' && !current.detector_fallback);
+      const format = (codec, width, height) =>
+        [codec, width && height && width+' × '+height].filter(Boolean).join(' · ');
+      mainFormat.textContent = format(current.codec, current.width, current.height);
+      secondaryFormat.textContent = format(current.detector_codec, ...(current.detector_size || []));
+    }
+    heading.append(stateLabel);
+    root.append(summary);
+    update();
+    cameraUpdates.addEventListener('change', update, {signal});
+    const change = btn('Изменить подключение', () => {
+      summary.hidden = true;
+      editor.hidden = false;
+      url.focus({preventScroll:true});
+    }, 'edit');
+    editor.append(btn('Отменить изменения подключения', () => {
+      url.value = sub.value = '';
+      clearSub.querySelector('input').checked = sub.disabled = false;
+      credentials.cancel();
+      editor.hidden = true;
+      summary.hidden = false;
+      change.focus({preventScroll:true});
+    }));
+    function stream(symbol, label, address, description) {
+      return el('div', {class:'connection-line'}, icon(symbol),
+        el('div', {}, el('small', {}, label), el('strong', {}, address), description));
+    }
+    async function load() {
+      summary.replaceChildren(el('small',{role:'status'},'Загрузка подключения…'));
+      try {
+        const saved = await request('cameras/'+encodeURIComponent(camera.id)+'/connection',{signal});
+        if (signal.aborted) return;
+        clearSub.hidden = !saved.secondary;
+        url.placeholder = 'Сейчас ' + saved.main;
+        sub.placeholder = saved.secondary ? 'Сейчас ' + saved.secondary : 'Не задан';
+        summary.replaceChildren(
+          stream('live', 'Основной поток RTSP', saved.main, mainFormat),
+          stream('zone', saved.secondary ? 'Второй поток для анализа' : 'Анализ движения',
+            saved.secondary || 'Основной поток', secondaryFormat),
+          stream(saved.authenticated ? 'lock' : 'unlock', 'Доступ к камере',
+            saved.authenticated ? 'Сохранены данные для входа' : 'Без логина и пароля'),
+          change);
+      } catch {
+        if (signal.aborted) return;
+        summary.replaceChildren(el('p',{class:'warning', role:'status'},'Не удалось загрузить параметры подключения.'),
+          btn('Повторить', load, 'refresh'), change);
+      }
+    }
+    load();
+  }
+  function apply(data) {
+    if (editor.hidden) return;
+    for (const [key, control] of [['url',url], ['sub_url',sub]]) {
+      const value = control.value.trim();
+      if (control.disabled || !value) continue;
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'rtsp:' || parsed.username || parsed.password || parsed.hash)
+        throw new Error('Укажите RTSP-адрес без имени пользователя, пароля и фрагмента.');
+      data[key] = value;
+    }
+    if (sub.disabled) data.sub_url = '';
+    credentials.apply(data);
+  }
+  return {node:root, apply};
 }
 function cameraEditor(camera, section) {
   const c = camera ? cameraById(camera.id) : {};
@@ -429,11 +519,7 @@ function cameraEditor(camera, section) {
     camera ? 'Настройки камеры' : 'Новая камера';
   const {box, close, signal} = modal(title);
   const name = input('text', {...cameraField, value:c.name, required:true, maxlength:64});
-  const connection = {...cameraField, type:'url', placeholder:'rtsp://camera.invalid/stream'};
-  const url = el('input', {...connection, required:!camera});
-  const sub = el('input', connection);
-  const credentials = cameraCredentials(Boolean(camera),signal);
-  const clearSub = check('Отключить второй поток', false, e => { sub.disabled = e.target.checked; });
+  const connection = !section && cameraConnection(camera, signal);
   const enabled = check('Подключаться к камере', !c.paused, () => {});
   const mode = select('Режим записи', modes, c.mode || 'motion');
   const pre = numeric(c.pre ?? 5, 0, 60), postroll = numeric(c.post ?? 90, 0, 3600);
@@ -445,7 +531,7 @@ function cameraEditor(camera, section) {
   const usage = el('small', {}, camera && 'Уже занято ' + sizeMB(c.used_mb));
   const quotaSection = el('div', {class:'quota-settings'},
     field('Квота камеры, МБ', quota, '0 — действует только общий лимит архива.'), usage, warning,
-    el('small', {}, 'Квота ограничивает размер записей камеры и не резервирует место. Защищённые ролики занимают место и не удаляются автоматически. Если они исчерпают квоту, запись камеры приостановится.'));
+    section && el('small', {}, 'Квота ограничивает размер записей камеры и не резервирует место. Защищённые ролики занимают место и не удаляются автоматически. Если они исчерпают квоту, запись камеры приостановится.'));
   let system;
   function showQuota() {
     const value = Number(quota.value);
@@ -460,20 +546,23 @@ function cameraEditor(camera, section) {
       'Общий лимит ' + sizeMB(s.quota_mb)].filter(Boolean).join(' · ');
     showQuota();
   }).catch(() => { /* Keep the editable per-camera limit available. */ });
-  const content = section ? [el('strong',{},c.name), section === 'quota' ? quotaSection : zone.node] : [
-    field('Название', name), field('Режим записи', mode), enabled,
-    el('details', {open:!camera}, el('summary', {}, 'Подключение'),
-      el('div', {class:'stack'},
-        camera && el('p', {}, 'Оставьте поля пустыми, чтобы сохранить текущее подключение.'),
-        field('Основной поток RTSP', url, 'Укажите данные для входа отдельно от адреса.'),
-        field('Второй поток для анализа', sub, 'Необязательно'), camera && clearSub,
-        credentials.access, credentials.section)),
-    zone.node,
-    el('details', {}, el('summary', {}, 'Запись и хранение'),
+  let content;
+  if (section) content = [el('strong',{},c.name), section === 'quota' ? quotaSection : zone.node];
+  else {
+    box.classList.add('camera-dialog');
+    const storage = el('details', {open:matchMedia('(min-width: 860px)').matches},
+      el('summary', {}, 'Запись и хранение'),
       el('div', {class:'stack'}, quotaSection,
         el('div', {class:'pair'}, field('До движения, с', pre), field('После движения, с', postroll)),
-        el('div', {class:'pair'}, field('Приоритет', priority, '1 — удалять первым, 10 — последним'), field('Срок, дней', days, '0 — без ограничения по возрасту')))),
-  ];
+        el('div', {class:'pair'}, field('Приоритет', priority, '1 — удалять первым'), field('Срок, дней', days, '0 — без ограничения')),
+        el('small', {}, 'Если защищённые записи займут всю квоту, запись остановится.')));
+    zone.node.addEventListener('toggle', () => { if (zone.node.open) storage.open = false; });
+    storage.addEventListener('toggle', () => { if (storage.open) zone.node.open = false; });
+    content = [
+      el('div', {class:'camera-basics'}, field('Название', name), field('Режим записи', mode), enabled),
+      el('div', {class:'camera-columns'}, connection.node, el('div', {}, zone.node, storage)),
+    ];
+  }
   const settings = formWithSubmit(camera ? 'Сохранить' : 'Добавить камеру', async () => {
     const latest = cameraById(c.id) || c;
     const data = {
@@ -485,15 +574,7 @@ function cameraEditor(camera, section) {
       const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity'];
       for (const key of Object.keys(data)) if (!edited.includes(key)) data[key] = latest[key];
     }
-    for (const [field, value] of [['url',url.value.trim()], ['sub_url',sub.value.trim()]]) {
-      if (!value) continue;
-      const parsed = new URL(value);
-      if (parsed.protocol !== 'rtsp:' || parsed.username || parsed.password || parsed.hash)
-        throw new Error('Укажите RTSP-адрес без имени пользователя, пароля и фрагмента.');
-      data[field] = value;
-    }
-    if (sub.disabled) data.sub_url = '';
-    if (!section) credentials.apply(data);
+    if (!section) connection.apply(data);
     if (data.quota_mb > 0 && data.quota_mb !== latest.quota_mb && data.quota_mb < latest.used_mb &&
         !confirm('Чтобы освободить место, служба может удалить старые незащищённые записи этой камеры. Сохранить квоту?')) return;
     await post('cameras', data);
@@ -506,12 +587,16 @@ function cameraEditor(camera, section) {
     render();
   }, ...content);
   settings.autocomplete = 'off';
+  if (!section) {
+    const save = settings.querySelector('button[type=submit]');
+    settings.append(el('div', {class:'camera-actions'}, btn('Отмена', close), save));
+  }
   box.append(settings);
   if (section === 'zones') {
     box.classList.add('zone-dialog');
     zone.node.open = true;
   } else if (section === 'quota') quota.focus();
-  else name.focus();
+  else if (!camera && matchMedia('(pointer: fine)').matches) name.focus();
 }
 function newPassword(signal) {
   const next = passwordInput(true, 'new_password');
@@ -1140,6 +1225,7 @@ function refresh() {
       const signature = list => JSON.stringify(list.map(c => [c.id,c.name,c.mode]));
       const changed = signature(cameras) !== signature(state.cameras);
       state.cameras = cameras;
+      cameraUpdates.dispatchEvent(new Event('change'));
       if (!current()) state.camera = cameras.find(c => c.id === state.prefs.current)?.id || ordered()[0]?.id || null;
       if (!byId('view')) { shell(); followLink(); }
       else if (changed) {
@@ -1153,6 +1239,7 @@ function refresh() {
       if (signal.aborted) return;
       if (!byId('view')) app.replaceChildren(empty('Сервер недоступен', 'Подключение возобновится автоматически.',btn('Повторить', refresh)));
       online(true);
+      cameraUpdates.dispatchEvent(new Event('change'));
       view?.update?.();
     } finally {
       if (!signal.aborted) {
