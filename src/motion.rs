@@ -16,6 +16,38 @@ const ROWS: usize = 120;
 const HALF_SECOND: i64 = 45_000;
 const MAX_EDGE: usize = 640;
 
+// Estimate the exposure change over the whole view, never just inside
+// a small zone that a single moving object could completely cover.
+fn exposure_shift(before: &[u8], after: &[u8]) -> i16 {
+    let mut histogram = [0usize; 511];
+    let (mut brighter, mut darker) = (0, 0);
+    for (&a, &b) in before.iter().zip(after) {
+        let delta = i16::from(b) - i16::from(a);
+        histogram[(delta + 255) as usize] += 1;
+        brighter += usize::from(delta >= 8);
+        darker += usize::from(delta <= -8);
+    }
+    if brighter.max(darker) * 10 < before.len() * 7 {
+        return 0;
+    }
+    let mut cumulative = 0;
+    for (i, &count) in histogram.iter().enumerate() {
+        cumulative += count;
+        if cumulative > before.len() / 2 {
+            // A broad distribution is a change of scene, not a uniform flash.
+            let support: usize = histogram[i.saturating_sub(14)..=(i + 14).min(510)]
+                .iter()
+                .sum();
+            return if support * 2 > before.len() {
+                i as i16 - 255
+            } else {
+                0
+            };
+        }
+    }
+    0
+}
+
 struct Zone {
     indices: Box<[u16]>,
     required: usize,
@@ -41,11 +73,16 @@ impl Zone {
         Some(Self { indices, required })
     }
 
-    fn changed(&self, before: &[u8], after: &[u8]) -> bool {
+    fn changed(&self, before: &[u8], after: &[u8], shift: i16) -> bool {
         self.indices
             .iter()
             .map(|&i| usize::from(i))
-            .filter(|&i| before[i].abs_diff(after[i]) > 24)
+            .filter(|&i| {
+                // Compensation may remove a false change but must never add
+                // one in an unchanged or saturated part of the image.
+                let expected = (i16::from(before[i]) + shift).clamp(0, 255) as u8;
+                before[i].abs_diff(after[i]) > 24 && expected.abs_diff(after[i]) > 24
+            })
             .nth(self.required - 1)
             .is_some()
     }
@@ -217,11 +254,12 @@ impl Detector {
     }
 
     fn compare(&mut self, jpeg: Bytes, pts: i64) -> (Bytes, bool) {
-        let motion = self.last_sample.is_some()
-            && self
-                .zones
+        let motion = self.last_sample.is_some_and(|_| {
+            let shift = exposure_shift(&self.previous, &self.current);
+            self.zones
                 .iter()
-                .any(|zone| zone.changed(&self.previous, &self.current));
+                .any(|zone| zone.changed(&self.previous, &self.current, shift))
+        });
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(pts);
         (jpeg, motion)
@@ -334,14 +372,44 @@ mod tests {
         let before = vec![40; COLS * ROWS];
         let mut after = before.clone();
         after[80..160].fill(200);
-        assert!(!zone.changed(&before, &after));
+        assert!(!zone.changed(&before, &after, 0));
         after[..80].fill(64);
-        assert!(!zone.changed(&before, &after));
+        assert!(!zone.changed(&before, &after, 0));
         after[..9].fill(65);
-        assert!(!zone.changed(&before, &after));
+        assert!(!zone.changed(&before, &after, 0));
         after[9] = 15;
-        assert!(zone.changed(&before, &after));
-        assert!(!Zone::new(&half, 50).unwrap().changed(&before, &after));
+        assert!(zone.changed(&before, &after, 0));
+        assert!(!Zone::new(&half, 50).unwrap().changed(&before, &after, 0));
+    }
+
+    #[test]
+    fn exposure_changes_preserve_local_motion_and_ignore_static_regions() {
+        let zone = Zone::new(&[[0., 0.], [0.2, 0.], [0.2, 1.], [0., 1.]], 1).unwrap();
+        let before = vec![108; ROWS * COLS];
+        for (next, offset) in [(61, -47), (146, 38)] {
+            let mut after = vec![next; ROWS * COLS];
+            let shifted = exposure_shift(&before, &after);
+            assert_eq!(shifted, offset);
+            assert!(!zone.changed(&before, &after, shifted));
+            for &i in &zone.indices {
+                after[i as usize] = 108;
+            }
+            assert!(!zone.changed(&before, &after, exposure_shift(&before, &after)));
+            for &i in &zone.indices[..400] {
+                after[i as usize] = 220;
+            }
+            assert!(zone.changed(&before, &after, exposure_shift(&before, &after)));
+        }
+        let mut local = before.clone();
+        for &i in &zone.indices {
+            local[i as usize] = 40;
+        }
+        assert_eq!(exposure_shift(&before, &local), 0);
+        assert!(zone.changed(&before, &local, 0));
+        let scene: Vec<u8> = (0..ROWS * COLS).map(|i| (119 + i % 100) as u8).collect();
+        assert_eq!(exposure_shift(&before, &scene), 0);
+        assert_eq!(exposure_shift(&[0; 10], &[255; 10]), 255);
+        assert_eq!(exposure_shift(&[255; 10], &[0; 10]), -255);
     }
 
     #[test]

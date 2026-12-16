@@ -606,6 +606,26 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
   sensitivity.oninput = () => { value.textContent = sensitivity.value; draw(); };
 
   const surface = el('canvas', {width:160,height:120}).getContext('2d',{willReadFrequently:true});
+  // Match the recorder's exposure estimate on the preview grid. A JPEG
+  // snapshot is an approximation of the detector's original luma plane.
+  function exposureShift(before, after) {
+    const histogram = new Uint16Array(511);
+    let darker = 0, brighter = 0, cumulative = 0;
+    for (let i=0; i<after.length; i++) {
+      const delta = after[i]-before[i];
+      histogram[delta+255]++;
+      if (delta >= 8) brighter++;
+      if (delta <= -8) darker++;
+    }
+    if (Math.max(brighter,darker)*10 < after.length*7) return 0;
+    for (let i=0; i<histogram.length; i++) {
+      cumulative += histogram[i];
+      if (cumulative <= after.length/2) continue;
+      const count = histogram.subarray(Math.max(0,i-14), i+15).reduce((a,b) => a+b, 0);
+      return count*2 > after.length ? i-255 : 0;
+    }
+    return 0;
+  }
   function compare() {
     surface.drawImage(bitmap,0,0,160,120);
     const pixels = surface.getImageData(0,0,160,120).data;
@@ -613,17 +633,20 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     for (let i=0; i<gray.length; i++) gray[i] = 0.299*pixels[4*i] + 0.587*pixels[4*i+1] + 0.114*pixels[4*i+2];
     let best = 0;
     if (previous) {
+      const shift = exposureShift(previous, gray);
       for (const area of (zones.length ? zones : [null])) {
         let total = 0, changes = 0;
         for (let i=0; i<gray.length; i++) {
           if (area && !covered((i%160+0.5)/160, (Math.floor(i/160)+0.5)/120, area)) continue;
           total++;
-          if (Math.abs(gray[i]-previous[i]) > 24) changes++;
+          const predicted = Math.min(255,Math.max(0,previous[i]+shift));
+          if (Math.abs(gray[i]-previous[i]) > 24 && Math.abs(gray[i]-predicted) > 24) changes++;
         }
         if (total) best = Math.max(best, changes*100/total);
       }
       const moved = best >= (101 - Number(sensitivity.value)) / 10;
-      preview.textContent = (moved ? 'Есть движение' : 'Нет движения') + ' · изменилось примерно ' + best.toFixed(1) + '% кадра в зоне';
+      preview.textContent = (moved ? 'Есть движение' : 'Нет движения') + ' · изменилось примерно ' + best.toFixed(1) + '% кадра в зоне'
+        + (shift ? ' · учтён перепад яркости' : '');
     }
     previous = gray;
   }
