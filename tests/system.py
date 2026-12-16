@@ -168,6 +168,38 @@ def password_change(server):
     assert owner("session") == original
 
 
+def connection_details(server):
+    owner = server.request
+    fields = dict(name="Synthetic", mode="off", paused=True, zones=[], sensitivity=70,
+                  pre=5, post=5, priority=1, days=0)
+    secret = secrets.token_urlsafe(24)
+    cid = owner("cameras", dict(fields, url=f"rtsp://camera.invalid/main?token={secret}",
+                                sub_url=f"rtsp://[::1]:8554/{secret}/stream",
+                                username="synthetic-user", password=secret))["id"]
+    path = f"cameras/{cid}/connection"
+    with server.client.open(server.origin + "/api/" + path, timeout=10) as response:
+        assert response.headers["Cache-Control"] == "no-store"
+        assert json.load(response) == {"main": "camera.invalid:554", "secondary": "[::1]:8554",
+                                       "authenticated": True}
+    visitor = TestServer(server.data)
+    visitor.connect(server.origin)
+    visitor.request(path, code=401)
+    viewer = dict(name="camera-viewer", password=secrets.token_urlsafe(24))
+    owner("users", dict(viewer, cameras=[cid]))
+    visitor.request("login", viewer)
+    visitor.request(path, code=403)
+    for request in (owner, visitor.request):
+        row = next(c for c in request("cameras") if c["id"] == cid)
+        assert not row.keys() & {"main", "secondary", "authenticated", "url", "sub_url",
+                                 "username", "password", "secret"}
+        assert all(text not in json.dumps(row) for text in
+                   ("camera.invalid", "[::1]", "synthetic-user", secret))
+    owner("cameras", dict(fields, id=cid, sub_url="", username="", password=""))
+    assert owner(path) == {"main": "camera.invalid:554", "secondary": None, "authenticated": False}
+    owner("logout", {})
+    owner(path, code=401)
+
+
 def run(root, server, port):
     s = server.request
     server.start()
@@ -261,6 +293,9 @@ def run(root, server, port):
     files = list(media.glob("*.mp4"))
     assert len(files) == len(clips)
     print("verified clips:", len(files), "decoded frames:", sum(map(decode, files)))
+    server.start()
+    connection_details(server)
+    server.stop()
     # Test the actual login response with the two browser-visible paths. The
     # cookie jar evaluates synthetic URLs locally without contacting a proxy.
     server.start(secure=True)

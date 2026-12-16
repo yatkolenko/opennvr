@@ -103,6 +103,13 @@ impl Server {
             .cloned()
             .ok_or(Code::UNAUTHORIZED)
     }
+    fn require_admin(&self, h: &HeaderMap) -> Api<()> {
+        if self.auth(h)?.admin {
+            Ok(())
+        } else {
+            Err(Code::FORBIDDEN)
+        }
+    }
     fn edit(&self, h: &HeaderMap, admin: bool) -> Api<Session> {
         let s = self.auth(h)?;
         if admin && !s.admin || h.get("X-CSRF").and_then(|v| v.to_str().ok()) != Some(&s.csrf) {
@@ -434,11 +441,9 @@ async fn change_password(
 
 async fn users(State(a): State<App>, h: HeaderMap) -> Api {
     storage(&a, move |a| {
-        if !a.auth(&h)?.admin {
-            return Err(Code::FORBIDDEN);
-        }
+        a.require_admin(&h)?;
         let db = a.svc.store.conn();
-        a.auth(&h)?;
+        a.require_admin(&h)?;
         let mut query = db
             .prepare("SELECT name,admin,cameras FROM users ORDER BY name")
             .map_err(internal)?;
@@ -629,16 +634,71 @@ struct Edit {
     password: Option<String>,
     sub_url: Option<String>,
 }
-fn rtsp(s: &str) -> bool {
-    s.len() <= 2048
-        && !s.chars().any(char::is_control)
-        && url::Url::parse(s).is_ok_and(|u| {
-            u.scheme() == "rtsp"
-                && u.has_host()
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.fragment().is_none()
-        })
+fn rtsp(s: &str) -> Option<url::Url> {
+    if s.len() > 2048 || s.chars().any(char::is_control) {
+        return None;
+    }
+    url::Url::parse(s).ok().filter(|u| {
+        u.scheme() == "rtsp"
+            && u.has_host()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+fn camera_address(raw: &str) -> Api<String> {
+    let url = rtsp(raw).ok_or(Code::SERVICE_UNAVAILABLE)?;
+    let host = url.host().ok_or(Code::SERVICE_UNAVAILABLE)?;
+    // RTSP is a non-special URL scheme. Its host can contain opaque text,
+    // including percent-encoded credentials or path separators.
+    if let url::Host::Domain(name) = host {
+        let dns = name.strip_suffix('.').unwrap_or(name);
+        if dns.len() > 253
+            || !dns.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
+    }
+    let port = url.port().unwrap_or(554);
+    if port == 0 {
+        return Err(Code::SERVICE_UNAVAILABLE);
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+async fn connection(State(a): State<App>, h: HeaderMap, Path(cam): Path<String>) -> Api {
+    a.require_admin(&h)?;
+    let summary = storage(&a, move |a| {
+        let store = &a.svc.store;
+        let camera = store
+            .cameras()
+            .map_err(internal)?
+            .into_iter()
+            .find(|c| c.id == cam)
+            .ok_or(Code::NOT_FOUND)?;
+        let ep = store
+            .endpoint(&camera)
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        let main = camera_address(&ep.url)?;
+        let secondary = (!ep.sub_url.is_empty())
+            .then(|| camera_address(&ep.sub_url))
+            .transpose()?;
+        Ok(Json(json!({
+            "main": main,
+            "secondary": secondary,
+            "authenticated": !ep.username.is_empty() || !ep.password.is_empty()
+        })))
+    })
+    .await;
+    // Password and role changes may revoke this session during the disk read.
+    a.require_admin(&h)?;
+    summary
 }
 async fn update_camera(State(a): State<App>, h: HeaderMap, Json(data): Json<Edit>) -> Api {
     a.edit(&h, true)?;
@@ -704,8 +764,8 @@ async fn apply_camera(a: App, h: HeaderMap, data: Edit) -> Api {
             ep.password = password
         }
         require(
-            rtsp(&ep.url)
-                && (ep.sub_url.is_empty() || rtsp(&ep.sub_url))
+            rtsp(&ep.url).is_some()
+                && (ep.sub_url.is_empty() || rtsp(&ep.sub_url).is_some())
                 && ep.username.len() <= 512
                 && ep.password.len() <= 1024,
         )?;
@@ -1079,6 +1139,7 @@ pub fn router(svc: Arc<Service>, secure: bool) -> Router {
         .route("/api/users", get(users).post(save_user))
         .route("/api/users/remove", post(remove_user))
         .route("/api/cameras", get(cameras).post(update_camera))
+        .route("/api/cameras/{id}/connection", get(connection))
         .route("/api/cameras/{id}/snapshot", get(snapshot))
         .route("/api/cameras/{id}/live", get(live))
         .route("/api/archive", get(archive))
@@ -1175,6 +1236,41 @@ mod tests {
         });
         ready.await.unwrap();
         (release, writer)
+    }
+
+    #[tokio::test]
+    async fn revoked_session_cannot_read_camera_address_after_a_disk_wait() {
+        let (_dir, app, headers) = authorized();
+        let camera: Camera = serde_json::from_value(json!({
+            "id":id(), "name":"Synthetic", "mode":"off", "paused":true,
+            "zones":[], "sensitivity":50, "pre":1, "post":1, "priority":1, "days":0
+        }))
+        .unwrap();
+        let endpoint = Endpoint {
+            url: "rtsp://camera.invalid/stream".into(),
+            ..Default::default()
+        };
+        app.svc.store.save_camera(&camera, &endpoint, None).unwrap();
+        let (release, writer) = stall_database(&app).await;
+        let mut request = std::pin::pin!(connection(State(app.clone()), headers, Path(camera.id)));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        app.invalidate("synthetic", None);
+        release.send(()).unwrap();
+        assert!(writer.join().unwrap());
+        assert_eq!(request.await.unwrap_err(), Code::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn camera_address_rejects_opaque_hosts_and_embedded_credentials() {
+        for raw in [
+            "rtsp://camera.invalid%2Fstream/one",
+            "rtsp://camera.invalid%40other.invalid/stream",
+            "rtsp://camera.invalid@other.invalid/stream",
+            "rtsp://camera.invalid:0/stream",
+            "http://camera.invalid/stream",
+        ] {
+            assert_eq!(camera_address(raw), Err(Code::SERVICE_UNAVAILABLE));
+        }
     }
 
     #[tokio::test]
