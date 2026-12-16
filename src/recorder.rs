@@ -601,7 +601,13 @@ impl Recorder {
         state.status = kind;
         let t = state.last_frame.unwrap_or_else(now);
         drop(state);
-        if self.gap.is_some_and(|(_, reason)| reason == kind) {
+        // A stalled stream commonly refuses the next connection. The outage
+        // stays open until a usable picture arrives, with one recovery notice.
+        let link = |reason: &str| matches!(reason, "stalled" | "offline");
+        if self
+            .gap
+            .is_some_and(|(_, reason)| reason == kind || (link(reason) && link(kind)))
+        {
             return;
         }
         if let Some((event, _)) = self.gap.take() {
@@ -856,6 +862,29 @@ mod tests {
             key: pts % 180_000 == 0,
             pts,
         })
+    }
+
+    #[tokio::test]
+    async fn repeated_connection_failures_share_a_single_gap() {
+        let (_dir, db, camera, feed) = paused_camera().await;
+        let mut writer = Recorder::new(camera, db.clone(), feed);
+        writer.gap("stalled");
+        let first = writer.gap.unwrap().0;
+        writer.gap("offline");
+        assert_eq!(writer.feed.state.lock().unwrap().status, "offline");
+        writer.gap("stalled");
+        assert_eq!(writer.gap.unwrap().0, first);
+        let count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind IN ('stalled','offline')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        writer.gap("storage");
+        assert_ne!(writer.gap.unwrap().0, first);
     }
 
     #[tokio::test]
