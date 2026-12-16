@@ -3,7 +3,8 @@ function query(camera, [from,to]) {
 }
 function videoUrl(id) { return './api/video/' + encodeURIComponent(id); }
 function rangeLabel(ctx, item) {
-  return ctx.stamp(item.start) + ' – ' + (item.end ? ctx.stamp(item.end) : 'сейчас');
+  const label = at => ctx.day(at) === ctx.state.day ? ctx.time(at) : ctx.stamp(at);
+  return label(item.start) + ' – ' + (item.end ? label(item.end) : 'сейчас');
 }
 function release(video) {
   video.pause();
@@ -35,385 +36,848 @@ function list(ctx) {
   }
   return {node:ctx.el('div', {class:'stack'}, body, more), display};
 }
-function timeline(ctx, files, events, [dayStart,dayEnd], onseek) {
-  const {el, time, signal} = ctx;
-  let from = dayStart, instant = from, duration = dayEnd-dayStart;
-  const canvas = el('canvas', {class:'track', 'aria-hidden':'true'});
-  const slider = el('input', {type:'range', class:'scrub', min:0, max:duration,
-    'aria-label':'Время в архиве', step:1000, oninput:e => onseek(from + Number(e.target.value))});
-  const cursor = el('span', {class:'cursor'});
-  const track = el('div', {class:'track-box'}, canvas, slider, cursor);
-  const position = value => Math.max(0, Math.min(1, (value-from) / duration));
-  function paint() {
-    const dpr = devicePixelRatio || 1;
-    const w = canvas.clientWidth;
-    canvas.width = Math.ceil(w*dpr);
-    canvas.height = Math.ceil(70*dpr);
-    const g = canvas.getContext('2d');
-    g.scale(dpr,dpr);
-    g.fillStyle = '#0c1015';
-    g.fillRect(0,10,w,34);
-    g.fillStyle = '#8ea0ac';
-    g.font = '12px system-ui';
-    const ticks = w < 480 ? 4 : w < 800 ? 6 : 12;
-    for (let i=0; i<=ticks; i++) {
-      const x = w*i/ticks;
-      g.fillRect(x,42,1,6);
-      g.textAlign = i === 0 ? 'left' : i === ticks ? 'right' : 'center';
-      const label = time(from + duration*i/ticks);
-      g.fillText(duration <= 600000 ? label : label.slice(0,5), x, 64);
-    }
-    function bar(item,y,height,color) {
-      const until = item.end ?? Date.now();
-      if (until <= from || item.start >= from + duration) return;
-      const start = position(item.start), end = position(until);
-      g.fillStyle = color;
-      g.fillRect(w*start, y, Math.max(1/dpr, w*(end-start)),height);
-    }
-    files.forEach(f => bar(f,17,20,'#43cab1'));
-    for (const e of events) {
-      if (e.kind === 'motion') bar(e,6,6,'#f5ba66');
-      else if (['storage','stalled','auth','offline'].includes(e.kind))
-        bar(e,38,5,e.kind === 'storage' ? '#f5809c' : '#ae8bed');
-    }
-  }
-  const resize = new ResizeObserver(paint);
-  resize.observe(canvas);
-  signal.addEventListener('abort', () => resize.disconnect(), {once:true});
-  const zoom = ctx.select('Масштаб шкалы', {day:'Сутки',hour:'Час',detail:'10 минут'},'day', center);
-  function center() {
-    duration = Math.min(dayEnd-dayStart, {day:dayEnd-dayStart, hour:3600000, detail:600000}[zoom.value]);
-    from = Math.max(dayStart, Math.min(instant - duration/2, dayEnd-duration));
-    slider.max = duration;
-    paint();
-    cursor.style.left = (position(instant)*100) + '%';
-    slider.value = instant-from;
-  }
-  function move(at) {
-    instant = at;
-    if (at < from || at > from + duration) center();
-    cursor.style.left = (position(at)*100) + '%';
-    slider.value = at-from;
-    slider.setAttribute('aria-valuetext',time(at));
-  }
-  const legend = el('div', {class:'row wrap legend'},
-    el('span', {class:'file-mark'}, 'Запись'),
-    events.some(e => e.kind === 'motion') && el('span', {class:'motion-mark'}, 'Движение'),
-    events.some(e => ['stalled','offline','auth'].includes(e.kind)) && el('span', {class:'lost-mark'}, 'Нет потока'),
-    events.some(e => e.kind === 'storage') && el('span', {class:'error-mark'}, 'Ошибка записи'));
-  return {node:el('div', {class:'day-chart'}, track, el('div', {class:'row wrap between'}, legend, zoom)), move};
+const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
+const marks = {
+  file:['Запись','#43cab1'], motion:['Движение','#f5ba66'],
+  offline:['Нет потока','#ae8bed'], storage:['Ошибка записи','#f5809c'],
+  restart:['Перезапуск','#72baff'], clock:['Изменение времени','#dae0e5'],
+};
+function markKind(kind) {
+  return ['stalled','auth'].includes(kind) ? 'offline' : kind;
 }
 
-function companion(ctx, layout, primary, bounds, at) {
-  const {el, select, state, signal, request} = ctx;
-  const others = state.cameras.filter(c => c.id !== state.camera);
-  if (!others.length) return;
-  const video = el('video', {playsinline:true, muted:true, 'aria-label':'Вторая камера'});
-  video.muted = true;
-  const note = el('div', {class:'screen-note'});
-  const frame = el('div', {class:'screen'}, video, note);
-  let files, file, token = 0;
-  const menu = select('Синхронно с камерой', {'':'Одна камера', ...Object.fromEntries(others.map(c => [c.id,c.name]))}, '', async e => {
-    const id = e.target.value;
-    const seq = ++token;
-    files = file = null;
-    release(video);
-    if (!id) { frame.remove(); return; }
-    note.textContent = 'Загрузка…';
-    layout.append(frame);
-    try {
-      const data = await request('archive' + query(id,bounds), {signal});
-      if (seq !== token || signal.aborted) return;
-      files = data;
-      sync();
-    } catch { if (seq === token) note.textContent = 'Не удалось загрузить записи'; }
+// All tracks use the same [start,end) UTC window, including on 23/25 hour days.
+function timeline(ctx, tracks, [start,end], seek, focus, span) {
+  const {el, action, signal, time} = ctx;
+  const day = end-start, minimum = Math.min(day, 10000);
+  const row = 44, height = row*tracks.length;
+  const labels = tracks.map(({camera}) => {
+    const label = ctx.btn(camera.name, () => focus(camera.id), null, 'truncate');
+    label.title = camera.name;
+    return label;
   });
-  function sync() {
-    if (!files) return;
-    const instant = at();
-    if (!file || file.start > instant || file.end <= instant) {
-      const next = files.find(v => v.start <= instant && v.end > instant);
-      if (next !== file) {
-        if (next) video.src = videoUrl(next.id);
-        else release(video);
-        file = next;
-      }
+  const canvas = el('canvas', {class:'track', 'aria-hidden':'true'});
+  const ruler = el('canvas', {class:'archive-ruler', 'aria-hidden':'true'});
+  const slider = el('input', {type:'range', class:'scrub', min:0, step:1, 'aria-label':'Время в архиве'});
+  const cursor = el('span', {class:'cursor'});
+  const box = el('div', {class:'track-box'}, canvas, slider, cursor);
+  box.style.height = height + 'px';
+  const many = tracks.length > 1;
+  const lanes = el('div', {class:'archive-lanes'}, many && el('div',{class:'lane-names'}, labels), box);
+  const tip = el('output', {class:'seek-tip', hidden:true});
+  const axis = el('div',{class:'archive-axis'}, ruler, tip);
+  const overview = el('div',{class:'archive-scale' + (many ? ' many' : '')},axis,lanes);
+  const presets = {day, hour:3600000, detail:600000, minute:60000};
+  const zoom = ctx.select('Масштаб шкалы',
+    {day:'Сутки',hour:'Час',detail:'10 минут',minute:'Минута',custom:''}, 'day',
+    () => scale(presets[zoom.value], instant, .5, true));
+  const custom = zoom.querySelector('[value=custom]');
+  custom.disabled = true;
+  const less = action('minus','Уменьшить масштаб', () => scale(duration*2,instant,.5,true));
+  const more = action('add','Увеличить масштаб', () => scale(duration/2,instant,.5,true));
+  const earlier = action('prev','Раньше', () => pan(-duration/2));
+  const later = action('next','Позже', () => pan(duration/2));
+  const center = action('focus','К курсору воспроизведения', () => scale(duration,instant,.5,true));
+  const controls = el('div',{class:'row tight scale-tools'}, earlier,less,zoom,more,later,center);
+  const used = new Set(['file']);
+  tracks.forEach(t => t.events.forEach(e => used.add(markKind(e.kind))));
+  const legend = el('div',{class:'row wrap legend'}, Object.entries(marks).filter(([id]) => used.has(id))
+    .map(([, [text,color]]) => {
+      const label = el('span',{},text);
+      label.style.setProperty('--mark',color);
+      return label;
+    }));
+  const node = el('div',{class:'day-chart archive-chart'},controls,overview,legend);
+  let duration = clamp(span ?? day,minimum,day), from = start, instant = start;
+  let animation = 0, draw = 0, following = true;
+  const fraction = t => (t-from)/duration;
+  function move(value,follow=false) {
+    if (follow) following = true;
+    instant = value;
+    if (following && !animation && (instant < from || instant >= from+duration))
+      setWindow(instant-duration/3,duration);
+    cursor.hidden = instant < from || instant > from+duration;
+    cursor.style.left = clamp(fraction(instant)*100,0,100) + '%';
+    slider.value = Math.round(instant-from);
+    slider.setAttribute('aria-valuetext',time(instant));
+  }
+  function context(c,w,h) {
+    const dpr = Math.min(2,devicePixelRatio || 1);
+    c.width = Math.ceil(w*dpr);
+    c.height = Math.ceil(h*dpr);
+    const g = c.getContext('2d');
+    g.scale(dpr,dpr);
+    return g;
+  }
+  function paint() {
+    draw = 0;
+    const w = box.clientWidth;
+    if (!w) return;
+    const g = context(canvas,w,height), r = context(ruler,w,36);
+    r.font = '12px system-ui';
+    r.fillStyle = '#b7c8d6';
+    const spacing = duration <= 600000 ? 68 : 49;
+    const step = [1,2,5,10,15,20,30,60,120,300,600,900,1200,1800,3600,7200,10800,14400,21600,43200,86400]
+      .find(s => s*1000*w/duration >= spacing)*1000;
+    function tick(x,at,align) {
+      r.fillRect(x,27,1,7);
+      r.textAlign = align;
+      const text = time(at);
+      r.fillText(duration<=600000 ? text : text.slice(0,5),x,20);
     }
-    if (!file) { note.textContent = 'Нет записи'; return; }
-    if (video.error) { note.textContent = 'Воспроизведение недоступно'; return; }
-    note.textContent = '';
-    const seconds = (instant - file.start)/1000;
-    if (Math.abs(video.currentTime-seconds) > 0.4) video.currentTime = seconds;
-    video.playbackRate = primary.playbackRate;
-    if (primary.paused || primary.ended) video.pause();
-    else if (video.paused) video.play().catch(() => { note.textContent = 'Воспроизведение недоступно'; });
+    tick(0,from,'left');
+    tick(w,from+duration,'right');
+    for (let t=start+Math.ceil((from-start)/step)*step; t < from+duration; t+=step) {
+      const x = fraction(t)*w;
+      if (x >= spacing*1.25 && x <= w-spacing*1.25) tick(x,t,'center');
+    }
+    function bar(item,y,h,kind) {
+      const until = item.end ?? Date.now();
+      if (!marks[kind] || until < from || item.start >= from+duration) return;
+      const x = clamp(fraction(item.start),0,1)*w;
+      const width = clamp(fraction(until),0,1)*w - x;
+      if (kind === 'file' && width <= 0) return;
+      g.fillStyle = marks[kind][1];
+      // A zero-duration outage is a point, never a fake video interval.
+      g.fillRect(x,y,Math.max(kind === 'file' ? 1 : 3,width),h);
+    }
+    tracks.forEach((track,i) => {
+      const top = i*row;
+      g.fillStyle = '#0c1015';
+      g.fillRect(0,top+1,w,row-2);
+      for (const file of track.files) bar(file,top+13,17,'file');
+      for (const e of track.events) {
+        const kind = markKind(e.kind);
+        const y = kind === 'motion' ? 4 : ['restart','clock'].includes(kind) ? 36 : 31;
+        bar(e,top+y,kind === 'motion' ? 7 : 5,kind);
+      }
+    });
   }
-  signal.addEventListener('abort', () => release(video), {once:true});
-  for (const event of ['timeupdate','playing','pause','ratechange','seeked']) primary.addEventListener(event,sync,{signal});
-  return {menu,sync};
-}
-
-// Some browsers accept HEVC in an MP4 container but cannot decode it. Start
-// requesting individual frames only after the native player reports failure.
-function frameReview(ctx, clock) {
-  const {el, btn, request, signal, stamp} = ctx;
-  const canvas = el('canvas', {hidden:true, 'aria-label':'Кадр из архива'});
-  const time = el('output', {});
-  const slider = el('input', {type:'range', min:0, step:1, 'aria-label':'Положение в ролике'});
-  const back = btn('−0,5 с', () => move(offset-500));
-  const next = btn('+0,5 с', () => move(offset+500));
-  const node = el('div', {class:'review', hidden:true},
-    el('small', {}, 'Браузер не воспроизводит ролик. Перемещайтесь по снимкам или скачайте оригинал MP4.'),
-    slider, el('div', {class:'row between wrap'}, back, time, next));
-  let file, offset, timer, active, deadline = 0;
-  function cancel() {
-    clearTimeout(timer);
-    active?.abort();
-    active = null;
+  function repaint() {
+    if (!draw) draw = requestAnimationFrame(paint);
   }
-  function stop() {
-    cancel();
-    file = null;
-    node.hidden = canvas.hidden = true;
+  function setWindow(left,size) {
+    duration = size;
+    from = clamp(left,start,end-duration);
+    slider.max = Math.round(duration)-1;
+    const preset = Object.keys(presets).find(k => presets[k] === duration);
+    const unit = duration >= 3600000 ? 3600000 : duration >= 60000 ? 60000 : 1000;
+    custom.textContent = Math.round(duration/unit*10)/10 + (unit === 3600000 ? ' ч' : unit === 60000 ? ' мин' : ' с');
+    zoom.value = preset || 'custom';
+    earlier.disabled = from <= start;
+    later.disabled = from+duration >= end;
+    more.disabled = duration <= minimum;
+    less.disabled = duration >= day;
+    move(instant);
+    repaint();
   }
-  function move(value) {
-    if (!file) return;
-    offset = Math.min(+slider.max, Math.max(0, Math.round(value)));
-    slider.value = offset;
-    back.disabled = !offset;
-    next.disabled = offset === +slider.max;
-    clock(file.start + offset);
-    time.textContent = 'Загрузка…';
-    canvas.hidden = true;
-    cancel();
-    // Debounce drag gestures and start no more than two decodes per second.
-    if (!document.hidden && !signal.aborted)
-      timer = setTimeout(load, Math.max(100, deadline - performance.now()));
+  function scale(size,at,ratio,smooth=false) {
+    cancelAnimationFrame(animation);
+    const target = clamp(size,minimum,day), left = clamp(at-target*ratio,start,end-target);
+    following = false;
+    const old = duration, origin = from, began = performance.now();
+    function frame(stamp) {
+      const p = smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches ?
+        clamp((stamp-began)/180,0,1) : 1;
+      const amount = 1 - (1-p)**3;
+      animation = p < 1 ? requestAnimationFrame(frame) : 0;
+      if (p === 1) {
+        setWindow(left,target);
+        following = instant >= from && instant < from+duration;
+      } else setWindow(origin+(left-origin)*amount,old+(target-old)*amount);
+    }
+    frame(began);
   }
-  async function load() {
-    const controller = active = new AbortController();
-    const path = 'video/' + encodeURIComponent(file.id) + '/snapshot?at=' + offset;
-    deadline = performance.now() + 500;
-    try {
-      const shot = await request(path, {binary:true, signal:controller.signal});
-      const image = await createImageBitmap(shot.blob);
-      try {
-        if (controller.signal.aborted) return;
-        canvas.width = image.width;
-        canvas.height = image.height;
-        canvas.getContext('2d').drawImage(image,0,0);
-        canvas.hidden = false;
-        const actual = shot.time ?? (file.start + offset);
-        clock(actual);
-        time.textContent = stamp(actual) + '.' + String(actual % 1000).padStart(3,'0');
-      } finally { image.close(); }
-    } catch {
-      if (!controller.signal.aborted) time.textContent = 'Кадр недоступен';
-    } finally { if (active === controller) active = null; }
+  function pan(offset) { scale(duration,from+offset,0,true); }
+  function commit(value) {
+    following = true;
+    seek(clamp(Math.round(value),start,end-1));
   }
-  slider.oninput = () => move(+slider.value);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) cancel();
-    else if (file) move(offset);
-  }, {signal});
-  signal.addEventListener('abort',stop,{once:true});
-  return {node, canvas, stop, show(clip,at) {
-    file = clip;
-    slider.max = Math.max(0, clip.end - clip.start - 1);
-    node.hidden = false;
-    move(at-clip.start);
+  slider.oninput = () => commit(from+Number(slider.value));
+  slider.onkeydown = e => {
+    const by = {ArrowLeft:-1000,ArrowRight:1000,ArrowDown:-1000,ArrowUp:1000,
+      PageDown:-duration/4,PageUp:duration/4}[e.key];
+    if (by != null) { e.preventDefault(); commit(instant+by); }
+  };
+  const points = new Map();
+  let gesture;
+  function location(e) {
+    const rect = box.getBoundingClientRect();
+    return clamp((e.clientX-rect.left)/rect.width,0,1);
+  }
+  function drag(e) {
+    if (!points.has(e.pointerId)) return;
+    points.set(e.pointerId,location(e));
+    const [a,b] = points.values();
+    if (points.size === 2) {
+      scale(gesture.span*gesture.distance/Math.max(.001,Math.abs(a-b)),gesture.anchor,(a+b)/2);
+    } else if (gesture.pan) scale(duration,gesture.anchor,a);
+    else {
+      tip.hidden = false;
+      tip.textContent = time(Math.min(end-1,from+a*duration));
+      tip.style.left = clamp(a*100,20,80) + '%';
+    }
+  }
+  function finish(e) {
+    if (!points.has(e.pointerId)) return;
+    if (e.type === 'pointerup' && points.size === 1 && !gesture.pan) commit(from+location(e)*duration);
+    points.delete(e.pointerId);
+    tip.hidden = true;
+    if (points.size) gesture = {pan:true,anchor:from+[...points.values()][0]*duration};
+  }
+  for (const target of [box,ruler]) {
+    target.onpointerdown = e => {
+      if (e.button !== 0 || points.size >= 2) return;
+      e.preventDefault();
+      cancelAnimationFrame(animation);
+      animation = 0;
+      target.setPointerCapture(e.pointerId);
+      points.set(e.pointerId,location(e));
+      const [a,b] = points.values();
+      if (points.size === 2) {
+        tip.hidden = true;
+        gesture = {span:duration, distance:Math.abs(a-b), anchor:from+(a+b)*duration/2};
+      } else gesture = {pan:target === ruler,anchor:from+a*duration};
+      drag(e);
+    };
+    target.onpointermove = drag;
+    target.onlostpointercapture = target.onpointercancel = target.onpointerup = finish;
+    target.addEventListener('wheel', e => {
+      e.preventDefault();
+      const f = location(e);
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) scale(duration,from+e.deltaX*duration/box.clientWidth,0);
+      else scale(duration*Math.exp(clamp(e.deltaY*(e.deltaMode ? .035 : .0025),-1,1)),from+f*duration,f);
+    }, {passive:false,signal});
+  }
+  const resize = new ResizeObserver(repaint);
+  resize.observe(box);
+  signal.addEventListener('abort', () => {
+    resize.disconnect();
+    cancelAnimationFrame(draw);
+    cancelAnimationFrame(animation);
+  }, {once:true});
+  setWindow(start,duration);
+  return {node, move, span:() => duration, select(id) {
+    labels.forEach((label,i) => label.setAttribute('aria-pressed',String(tracks[i].camera.id === id)));
   }};
 }
 
-function library(ctx, bounds, files, events) {
-  const {root, el, signal, btn, action, select, check, state, time, post, toast, preference, navigate} = ctx;
-  const video = el('video', {controls:true, playsinline:true, preload:'metadata','aria-label':ctx.current().name});
-  const error = el('div', {class:'screen-note'});
-  const review = frameReview(ctx, clock);
-  const stage = el('div', {class:'playback'}, el('div', {class:'screen'},video,review.canvas,error));
-  const now = el('strong', {class:'archive-time'});
-  const note = el('span', {class:'transition', role:'status'});
-  const range = el('small', {});
-  let index, instant, selectedRow, previousIndex, nextIndex;
-  const chart = timeline(ctx, files, events, bounds, seek);
-  const second = companion(ctx, stage, video, bounds, () => instant);
-  const speeds = {1:'1×', 2:'2×', 5:'5×', 10:'10×'};
-  const speed = select('Скорость', speeds, state.prefs.speed || 1, e => {
-    preference('speed',+e.target.value);
-    video.playbackRate = state.prefs.speed;
-  });
-  const skip = check('Пропускать паузы',state.prefs.skip, e => preference('skip',e.target.checked));
-  const prev = action('prev','Предыдущий ролик',() => open(previousIndex, true));
-  const next = action('next','Следующий ролик',() => open(nextIndex, true));
-  const protect = btn('',toggleProtection);
-  const download = el('a', {class:'button square', download:true, 'aria-label':'Скачать ролик', title:'Скачать'},ctx.icon('download'));
-  const player = el('section', {class:'player'}, stage, review.node,
-    el('div', {class:'player-controls'},
-      el('div', {class:'row tight'}, prev, now, next),
-      el('div', {class:'row tight'}, speed, download, state.user.admin && protect)),
-    el('div', {class:'row wrap between playback-options'}, skip, second?.menu),
-    chart.node, el('div', {class:'row wrap between legend'}, range, note,
-      btn('Обновить', ctx.render, 'refresh')));
-  const clips = list(ctx);
-  const motion = events.filter(e => e.kind === 'motion');
-  const moved = new Set(files.filter(f => motion.some(e => f.start < (e.end || Date.now()) && f.end > e.start)));
-  const filters = {all:'Все записи'};
-  if (moved.size) filters.motion = 'Движение';
-  if (files.some(f => f.protected)) filters.saved = 'Защищённые';
-  const filter = select('Метки', filters, 'all', showClips);
-  const roles = el('section', {class:'card clips stack'}, el('div', {class:'row wrap between'},
-    el('h2', {}, 'Ролики'), filter), clips.node, btn('События', () => navigate('events'), 'events'));
-  root.replaceChildren(el('div', {class:'library'},player,roles));
-
-  function mark() {
-    selectedRow?.removeAttribute('aria-current');
-    selectedRow = clips.node.querySelector('[data-clip="' + index + '"]');
-    selectedRow?.setAttribute('aria-current','true');
-    const f = files[index];
-    protect.replaceChildren(ctx.icon(f.protected ? 'unlock' : 'lock'), f.protected ? 'Снять защиту' : 'Защитить');
-    protect.disabled = !f;
-    const size = f.size < 100000 ? Math.ceil(f.size/1000) + ' КБ' : (f.size/1e6).toFixed(1) + ' МБ';
-    range.textContent = rangeLabel(ctx,f) + ' · ' + size;
+// The NAS admits one archive preview decode at a time. Coalesce pending
+// requests by tile and keep one fair, rate-limited queue for the entire grid.
+function previews(ctx) {
+  const waiting = new Map();
+  let active, timer, deadline = 0;
+  function schedule() {
+    if (active || timer || !waiting.size || ctx.signal.aborted || document.hidden) return;
+    timer = setTimeout(load, Math.max(80, deadline-performance.now()));
   }
-  function showClips() {
-    const visible = files.filter(f => filter.value === 'all' || (filter.value === 'saved' ? f.protected : moved.has(f)));
-    clips.display(visible.slice().reverse(), f => {
-      const i = files.indexOf(f);
-      const row = btn(el('span', {}, rangeLabel(ctx,f),
-        el('small',{}, Math.max(1,Math.round((f.end-f.start)/1000)) + ' с',
-          moved.has(f) && ' · Движение', f.protected && ' · Защищён')),
-        () => open(i,true), 'timeline', 'list-row');
-      row.dataset.clip = i;
-      return row;
-    }, 'Записей с такой меткой нет');
-    if (index != null) mark();
-  }
-  async function toggleProtection() {
-    const f = files[index];
-    protect.disabled = true;
+  async function load() {
+    timer = null;
+    if (ctx.signal.aborted || document.hidden || !waiting.size) return;
+    const [key,job] = waiting.entries().next().value;
+    waiting.delete(key);
+    const controller = new AbortController();
+    active = {key,controller};
+    deadline = performance.now()+500;
     try {
-      await post('video/' + encodeURIComponent(f.id) + '/protect', {protected:!f.protected});
-      if (signal.aborted) return;
-      f.protected = !f.protected;
-      if (f.protected && !filter.querySelector('[value=saved]')) filter.append(el('option', {value:'saved'}, 'Защищённые'));
-      showClips();
-    } catch (e) { toast(e.message); }
-    finally { protect.disabled = false; }
+      const shot = await ctx.request('video/'+encodeURIComponent(job.file.id)+'/snapshot?at='+job.offset,
+        {binary:true,signal:controller.signal});
+      if (controller.signal.aborted) return;
+      const image = await createImageBitmap(shot.blob);
+      try {
+        if (!controller.signal.aborted) job.done(image,shot.time);
+      } finally { image.close(); }
+    } catch { if (!controller.signal.aborted) job.done(null); }
+    finally { active = null; schedule(); }
   }
-  function clock(at) {
-    instant = at;
-    chart.move(at);
-    now.textContent = time(at);
-  }
-  function arrows(back, forward) {
-    previousIndex = back;
-    nextIndex = forward;
-    prev.disabled = !files[back];
-    next.disabled = !files[forward];
-  }
-  function open(i, play, at = files[i].start) {
-    const f = files[i];
-    note.textContent = '';
-    error.textContent = '';
-    arrows(i-1,i+1);
-    if (index === i && video.hidden) { review.show(f, at); return; }
-    if (index !== i) {
-      review.stop();
-      speed.hidden = video.hidden = false;
-      if (second) second.menu.disabled = false;
-      index = i;
-      download.href = video.src = videoUrl(f.id);
-      video.defaultPlaybackRate = +speed.value;
-      video.playbackRate = +speed.value;
-      mark();
-    }
-    video.currentTime = (at - f.start)/1000;
-    clock(at);
-    second?.sync();
-    if (play) video.play().catch(e => {
-      if (!signal.aborted && i === index && !video.hidden && e.name !== 'AbortError') note.textContent = 'Нажмите кнопку воспроизведения';
-    });
-  }
-  function seek(at) {
-    const i = files.findIndex(f => f.start <= at && at < f.end);
-    if (i !== -1) { open(i,true,at); return; }
-    const later = files.findIndex(f => f.start > at);
-    video.pause();
-    if (state.prefs.skip && later !== -1) {
-      open(later,true);
-      note.textContent = 'Переход к ' + time(files[later].start);
-    } else {
-      review.stop();
-      clock(at);
-      error.textContent = 'Нет записи в ' + time(at);
-      note.textContent = later < 0 ? 'Конец записей за день' : 'Следующая запись ' + time(files[later].start);
-      arrows(later < 0 ? files.length - 1 : later-1, later);
-      second?.sync();
+  ctx.signal.addEventListener('abort', () => {
+    clearTimeout(timer);
+    waiting.clear();
+    active?.controller.abort();
+  }, {once:true});
+  return {
+    add(key,job) { waiting.set(key,job); schedule(); },
+    cancel(key) {
+      waiting.delete(key);
+      if (active?.key === key) active.controller.abort();
+    },
+  };
+}
+
+// A simultaneous seek in a large grid can exhaust the recorder's storage
+// slots. Admit new MP4 opens in small batches until metadata is available.
+function mediaQueue(signal) {
+  const pending = new Map(), active = new Map();
+  function drain() {
+    if (signal.aborted || document.hidden) return;
+    while (active.size < 3 && pending.size) {
+      const [video,url] = pending.entries().next().value;
+      pending.delete(video);
+      const finish = () => {
+        clearTimeout(timer);
+        video.removeEventListener('loadedmetadata',finish);
+        video.removeEventListener('error',finish);
+        active.delete(video);
+        drain();
+      };
+      const timer = setTimeout(finish,8000);
+      video.addEventListener('loadedmetadata',finish);
+      video.addEventListener('error',finish);
+      active.set(video,finish);
+      video.src = url;
     }
   }
-  video.ontimeupdate = () => {
-    if (!video.hidden && index != null && !error.textContent) clock(files[index].start + Math.round(video.currentTime*1000));
+  return {
+    open(video,url) { pending.set(video,url); drain(); },
+    cancel(video) { pending.delete(video); active.get(video)?.(); },
   };
-  video.onplay = () => { error.textContent = ''; arrows(index-1,index+1); };
-  video.onratechange = () => {
-    if (Object.hasOwn(speeds,video.playbackRate)) speed.value = video.playbackRate;
-  };
+}
+
+function tile(ctx, track, queue, media, multiple, select, fallback) {
+  const {el,signal} = ctx;
+  const {camera} = track;
+  const video = el('video', {playsinline:true, muted:true, preload:'auto', 'aria-label':camera.name});
+  video.muted = true;
+  const image = el('canvas', {hidden:true, 'aria-label':'Кадр из архива'});
+  const badge = el('span',{class:'shot-time',hidden:true});
+  const message = el('span',{class:'screen-note'});
+  const frame = el('div',{class:'screen'}, video,image,badge,message);
+  const title = el('span',{class:'archive-caption truncate'},camera.name);
+  const node = ctx.btn([frame,multiple && title], () => select(camera.id), null, 'archive-tile');
+  node.setAttribute('aria-label',camera.name);
+  let clip, snapshot = false, error = false, target = 0, pending, lastOffset, rate;
+  function clearImage() {
+    queue.cancel(camera.id);
+    lastOffset = null;
+    image.hidden = badge.hidden = true;
+  }
+  function stop() {
+    clearImage();
+    media.cancel(video);
+    if (video.hasAttribute('src')) release(video);
+    video.hidden = true;
+    clip = pending = null;
+    snapshot = error = false;
+  }
+  function shot(force) {
+    const offset = Math.floor(target - clip.start);
+    if (force) clearImage();
+    if (lastOffset != null && Math.abs(lastOffset-offset)<500) return;
+    lastOffset = offset;
+    if (image.hidden) message.textContent = 'Загрузка кадра…';
+    queue.add(camera.id,{file:clip,offset,done(bitmap,actual) {
+      if (!bitmap) {
+        image.hidden = badge.hidden = true;
+        message.textContent = 'Кадр недоступен';
+        return;
+      }
+      image.width = bitmap.width;
+      image.height = bitmap.height;
+      image.getContext('2d').drawImage(bitmap,0,0);
+      image.hidden = badge.hidden = false;
+      badge.textContent = actual == null ? 'Снимок' : 'Снимок · '+ctx.time(actual)+'.'+String(actual%1000).padStart(3,'0');
+      message.textContent = '';
+    }});
+  }
+  function position() {
+    if (clip && !snapshot && !error) video.currentTime = (target-clip.start)/1000;
+  }
+  function reveal() {
+    if (!clip || snapshot || error || video.seeking || video.readyState < 2) return;
+    video.hidden = false;
+    message.textContent = '';
+  }
+  video.onloadedmetadata = position;
+  video.onseeked = video.oncanplay = reveal;
   video.onerror = () => {
-    if (signal.aborted || video.hidden || !video.error) return;
+    if (!clip || !video.error || signal.aborted) return;
+    video.hidden = true;
     if (![3,4].includes(video.error.code)) {
-      error.textContent = 'Не удалось открыть ролик';
+      error = true;
+      message.textContent = 'Не удалось открыть ролик';
       ctx.refresh();
       return;
     }
-    const clip = files[index];
-    video.hidden = speed.hidden = true;
+    snapshot = true;
     release(video);
-    if (second) {
-      second.menu.value = '';
-      second.menu.dispatchEvent(new Event('change'));
-      second.menu.disabled = true;
+    fallback(camera.id);
+    shot(true);
+  };
+  function sync(file,instant,playing,speed,force) {
+    target = instant;
+    if (!file) {
+      if (clip) stop();
+      video.hidden = true;
+      message.textContent = track.failed ? 'Ошибка загрузки архива' : 'Нет записи';
+      return;
     }
-    note.textContent = '';
-    if (instant >= clip.start && instant < clip.end) review.show(clip,instant);
-  };
-  video.onended = () => {
-    const n = index + 1;
-    if (!files[n]) return;
-    const gap = files[n].start - files[index].end > 250;
-    if (gap && !state.prefs.skip) { note.textContent = 'Следующая запись ' + time(files[n].start); return; }
-    open(n,true);
-    if (gap) note.textContent = 'Переход к ' + time(files[n].start);
-  };
-  signal.addEventListener('abort', () => release(video), {once:true});
-  showClips();
-  open(files.length-1, false);
-  if (state.at != null) {
-    const event = events.find(e => e.start === state.at && e.video);
-    const i = files.findIndex(f => f.id === event?.video);
-    if (i >= 0) open(i, true, Math.max(event.start, files[i].start));
-    else seek(state.at);
+    if (file !== clip) {
+      stop();
+      clip = file;
+      message.textContent = 'Загрузка…';
+      media.open(video,videoUrl(file.id));
+      video.defaultPlaybackRate = speed;
+      rate = null;
+    }
+    if (snapshot) { shot(force); return; }
+    if (error || !video.hasAttribute('src')) return;
+    if (rate !== speed) video.playbackRate = rate = speed;
+    if (video.readyState >= 1 && (force || (!video.seeking && Math.abs(video.currentTime-(target-clip.start)/1000) > .25))) {
+      video.hidden = true;
+      position();
+    }
+    if (!playing) video.pause();
+    else if (video.paused && !pending && !video.ended) {
+      const result = pending = video.play();
+      result.catch(e => {
+        if (result !== pending || signal.aborted || e.name === 'AbortError' || snapshot) return;
+        if (e.name === 'NotAllowedError') {
+          error = true;
+          message.textContent = 'Браузер заблокировал видео';
+        }
+      }).finally(() => { if (pending === result) pending = null; });
+    }
   }
+  signal.addEventListener('abort',stop,{once:true});
+  return {node, sync, stop, snapshot:() => snapshot,
+    ready:() => !clip || snapshot || error || video.readyState >= 2};
+}
+
+// Binary search avoids scanning thousands of segments on each clock tick.
+function locate(files, at) {
+  let lo = 0, hi = files.length;
+  while (lo < hi) {
+    const i = (lo+hi) >> 1;
+    if (files[i].start <= at) lo = i+1;
+    else hi = i;
+  }
+  const i = lo-1;
+  return {file:files[i]?.end > at ? files[i] : null,index:i,next:files[lo]};
+}
+
+function clipList(ctx, choose) {
+  const {el,btn,signal} = ctx;
+  const clips = list(ctx);
+  const title = el('h2',{});
+  const filter = ctx.select('Метки', {all:'Все записи'}, 'all', show);
+  const node = el('section',{class:'card clips stack'},
+    el('div',{class:'row wrap between'},title,filter),clips.node,
+    btn('События', () => ctx.navigate('events'), 'events'));
+  let current, track, selected;
+  const motion = new Set();
+  function mark(file) {
+    current = file;
+    selected?.removeAttribute('aria-current');
+    selected = file && clips.node.querySelector('[data-clip="'+file.id+'"]');
+    selected?.setAttribute('aria-current','true');
+  }
+  function show() {
+    const value = filter.value;
+    const filters = {all:'Все записи'};
+    if (motion.size) filters.motion = 'Движение';
+    if (track.files.some(f => f.protected)) filters.saved = 'Защищённые';
+    filter.replaceChildren(...Object.entries(filters).map(([v,name]) => el('option',{value:v},name)));
+    filter.value = filters[value] ? value : 'all';
+    const visible = track.files.filter(f => filter.value === 'all' || (filter.value === 'saved' ? f.protected : motion.has(f)));
+    clips.display(visible.reverse(), f => {
+      const row = btn(el('span',{},rangeLabel(ctx,f),
+        el('small',{}, Math.max(1,Math.round((f.end-f.start)/1000)) + ' с',
+          motion.has(f) && ' · Движение', f.protected && ' · Защищён')),
+        () => choose(f), 'timeline', 'list-row');
+      row.dataset.clip = f.id;
+      if (current === f) {
+        selected = row;
+        row.setAttribute('aria-current','true');
+      }
+      return row;
+    }, track.failed ? 'Не удалось загрузить архив' :
+      track.files.length ? 'Записей с такой меткой нет' : 'За этот день нет записей');
+  }
+  function open(t,multiple) {
+    track = t;
+    title.textContent = multiple ? t.camera.name : 'Ролики';
+    filter.value = 'all';
+    motion.clear();
+    const events = t.events.filter(e => e.kind === 'motion').sort((a,b) => a.start-b.start);
+    let i = 0;
+    for (const f of t.files) {
+      while (i < events.length && (events[i].end ?? Infinity) <= f.start) i++;
+      if (events[i]?.start < f.end) motion.add(f);
+    }
+    if (!signal.aborted) show();
+  }
+  return {node,open,mark,show};
+}
+
+// A local time may be absent or occur twice on a clock-change day.
+// Test each offset in the selected zone, independent of the browser zone.
+function instants(ctx,[start,end],value) {
+  const local = text => {
+    const [hour,minute,second=0] = text.split(':').map(Number);
+    return ((hour*60+minute)*60+second)*1000;
+  };
+  const wanted = local(value);
+  const matches = new Set();
+  for (let t=start; t<end; t+=1800000) {
+    const at = t + wanted - local(ctx.time(t));
+    if (at >= start && at < end && local(ctx.time(at)) === wanted) matches.add(at);
+  }
+  return [...matches].sort((a,b) => a-b);
+}
+
+function library(ctx, tracks, bounds, previous, reload) {
+  const {el, action, signal, state, time, preference} = ctx;
+  const [start,end] = bounds;
+  const multiple = tracks.length > 1;
+  let active = tracks.find(t => t.camera.id === state.camera);
+  const queue = previews(ctx), media = mediaQueue(signal);
+  const saved = new Set();
+  const clock = ctx.btn('',jump,null,'archive-time');
+  clock.title = 'Перейти ко времени';
+  const notice = el('span',{class:'transition',role:'status'});
+  const range = el('small',{});
+  const play = action('play','Воспроизвести', () => toggle(!playing),'transport');
+  const prev = action('prev','Предыдущий ролик',() => open(before));
+  const next = action('next','Следующий ролик',() => open(after));
+  const chart = timeline(ctx,tracks,bounds,at => seek(at,playing), focus,previous?.span);
+  const speeds = {1:'1×',2:'2×',5:'5×',10:'10×'};
+  const speed = ctx.select('Скорость',speeds,speeds[state.prefs.speed] ? state.prefs.speed : 1, () => {
+    preference('speed',+speed.value);
+    paint();
+  });
+  const skip = ctx.check('Пропускать паузы',state.prefs.skip, e => preference('skip',e.target.checked));
+  const protect = ctx.btn('',toggleProtection);
+  const download = el('a',{class:'button square',download:true,'aria-label':'Скачать ролик',title:'Скачать'},ctx.icon('download'));
+  const clips = clipList(ctx,open);
+  const review = el('div',{class:'review',hidden:true},
+    el('small',{},'Браузер не воспроизводит ролик. Доступны снимки и оригинал MP4.'),
+    el('div',{class:'row between wrap'},
+      ctx.btn('−0,5 с', () => step(-500)), ctx.btn('+0,5 с', () => step(500))));
+  const scrub = el('input',{type:'range',min:0,step:1,'aria-label':'Положение в ролике',
+    oninput:() => seek(current.start+Number(scrub.value),playing)});
+  tracks.forEach(t => {
+    t.player = tile(ctx,t,queue,media,multiple,
+      id => multiple ? focus(id) : toggle(!playing),
+      () => {
+        if (!multiple) toggle(false);
+        review.hidden = !tracks.some(t => t.player.snapshot());
+      });
+  });
+  const grid = el('div',{class:'archive-grid grid ' + (multiple ? tracks.length<=4 ? 'four' : 'all' : 'one')},
+    tracks.map(t => t.player.node));
+  const full = action('full','На весь экран', async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await player.requestFullscreen();
+    } catch { ctx.toast('Полноэкранный режим недоступен'); }
+  });
+  full.hidden = !document.fullscreenEnabled;
+  const warning = tracks.some(t => t.failed || t.missingEvents) &&
+    el('p',{class:'warning'}, 'Не все записи или метки загружены. Обновите архив.');
+  const videos = el('div',{class:'archive-videos'},grid,
+    el('div',{class:'player-controls transport-bar'},
+      el('div',{class:'row tight'},prev,play,next,clock),
+      el('div',{class:'row tight'},speed,full)),
+    !multiple && scrub, review);
+  const controls = el('div',{class:'archive-navigation'},chart.node,
+    el('div',{class:'row wrap between playback-options'},skip,ctx.btn('Обновить',reload,'refresh')),
+    el('div',{class:'row wrap between legend'},
+      el('div',{class:'grow'},range,notice),
+      el('div',{class:'row tight'},download,state.user.admin && protect)));
+  const player = el('section',{class:'player archive-player'},videos,controls);
+  const node = el('div',{class:'library'+(multiple ? ' multi-archive' : '')},player,clips.node);
+  const available = tracks.filter(t => t.files.length);
+  const last = Math.min(end, Math.max(...available.map(t => t.files.at(-1).end)))-1;
+  const first = Math.max(start, Math.min(...available.map(t => t.files[0].start)));
+  let current, before, after, playing = false, instant, timer, tickAt;
+  function jump() {
+    const resume = playing;
+    toggle(false);
+    const input = el('input',{type:'time',step:1,required:true,value:time(instant)});
+    const warning = el('p',{class:'warning',role:'alert'});
+    const choice = ctx.select('Повторяющееся время', {0:'Первое вхождение',1:'Второе вхождение'},0);
+    choice.hidden = true;
+    const go = el('button',{type:'submit',class:'primary'},'Перейти');
+    const dialog = el('dialog',{'aria-label':clock.title},
+      el('div',{class:'row between'},el('h2',{},clock.title),action('close','Закрыть',() => dialog.close())),
+      el('form',{class:'stack',onsubmit:e => {
+        e.preventDefault();
+        const options = instants(ctx,bounds,input.value);
+        if (!options.length) {
+          warning.textContent = 'Такого времени в эти сутки нет из-за перевода часов.';
+          return;
+        }
+        if (options.length > 1 && choice.hidden) {
+          warning.textContent = 'В эти сутки часы перевели назад. Выберите время.';
+          choice.hidden = false;
+          choice.focus();
+          return;
+        }
+        dialog.close('seek');
+        seek(options[choice.hidden ? 0 : +choice.value],resume,false);
+      }},ctx.field('Время записи',input),warning,choice,go));
+    input.oninput = () => { choice.hidden = true; warning.textContent = ''; };
+    dialog.onclose = () => {
+      dialog.remove();
+      if (dialog.returnValue !== 'seek' && !signal.aborted && resume) toggle(true);
+    };
+    player.append(dialog);
+    dialog.showModal();
+  }
+  function step(ms) {
+    const at = !multiple && current ? clamp(instant+ms,current.start,current.end-1) : instant+ms;
+    seek(at,false,false);
+  }
+  function mark() {
+    clips.mark(current);
+    if (!current) {
+      download.removeAttribute('href');
+      range.textContent = active.failed ? 'Ошибка загрузки архива' : 'Нет записи в выбранное время';
+    } else {
+      const f = current;
+      download.href = videoUrl(f.id);
+      protect.replaceChildren(ctx.icon(f.protected ? 'unlock' : 'lock'), f.protected ? 'Снять защиту' : 'Защитить');
+      protect.disabled = saved.has(f);
+      const size = f.size < 100000 ? Math.ceil(f.size/1000)+' КБ' : (f.size/1e6).toFixed(1)+' МБ';
+      range.textContent = (multiple ? active.camera.name+' · ' : '') + rangeLabel(ctx,f)+' · '+size;
+      scrub.max = f.end-f.start-1;
+    }
+    scrub.hidden = protect.hidden = download.hidden = !current;
+  }
+  async function toggleProtection() {
+    const file = current;
+    if (!file || saved.has(file)) return;
+    saved.add(file);
+    protect.disabled = true;
+    try {
+      await ctx.post('video/'+encodeURIComponent(file.id)+'/protect',{protected:!file.protected});
+      if (signal.aborted) return;
+      file.protected = !file.protected;
+      if (active.files.includes(file)) clips.show();
+    } catch (e) { if (!signal.aborted) ctx.toast(e.message); }
+    finally {
+      saved.delete(file);
+      if (current === file && !signal.aborted) mark();
+    }
+  }
+  function focus(id) {
+    active = tracks.find(t => t.camera.id === id);
+    if (state.camera !== id) ctx.setArchiveCamera(id);
+    for (const t of tracks) t.player.node.setAttribute('aria-pressed',String(t === active));
+    chart.select(id);
+    clips.open(active,multiple);
+    current = undefined;
+    if (instant != null) paint();
+  }
+  function paint(force=false) {
+    if (signal.aborted) return;
+    clock.textContent = time(instant);
+    clock.dataset.time = instant;
+    chart.move(instant,force);
+    for (const t of tracks) {
+      const {file,index,next:later} = locate(t.files,instant);
+      t.file = file;
+      if (!document.hidden) t.player.sync(file,instant,playing,+speed.value,force);
+      if (t !== active) continue;
+      before = t.files[file ? index-1 : index];
+      after = later;
+      prev.disabled = !before;
+      next.disabled = !after;
+      if (file !== current) {
+        current = file;
+        mark();
+      }
+    }
+    if (current && !multiple) scrub.value = instant-current.start;
+    review.hidden = !tracks.some(t => t.player.snapshot());
+  }
+  function open(file) { seek(file.start,true,false); }
+  function seek(at,resume,allowSkip=true) {
+    notice.textContent = '';
+    instant = clamp(Math.round(at),start,end-1);
+    advance(allowSkip);
+    if (instant > last || !available.length) resume = false;
+    toggle(resume,true);
+  }
+  // Skip only an interval empty on every displayed camera. A missing
+  // recording on the active tile must never move any other camera in time.
+  function advance(allowSkip) {
+    if (!allowSkip || !state.prefs.skip || tracks.some(t => t.failed)) return;
+    let following = Infinity;
+    for (const t of tracks) {
+      const {file,next} = locate(t.files,instant);
+      if (file) return;
+      if (next) following = Math.min(following,next.start);
+    }
+    if (following < end) {
+      instant = following;
+      notice.textContent = 'Переход к '+time(instant);
+    }
+  }
+  function toggle(value,force=false) {
+    clearTimeout(timer);
+    if (playing && !value) force = true;
+    playing = Boolean(value && available.length && !document.hidden);
+    if (playing && instant >= last) {
+      instant = first;
+      notice.textContent = 'Переход к '+time(instant);
+      force = true;
+    }
+    const label = playing ? 'Пауза' : 'Воспроизвести';
+    play.title = label;
+    play.setAttribute('aria-label',label);
+    play.replaceChildren(ctx.icon(playing ? 'pause' : 'play'));
+    play.disabled = !available.length;
+    paint(force);
+    if (playing) {
+      tickAt = performance.now();
+      timer = setTimeout(tick,40);
+    }
+  }
+  // No camera owns the clock. A stalled or unsupported secondary decoder
+  // cannot drive the cursor backwards or hide a gap on another track.
+  function tick() {
+    if (!playing || document.hidden || signal.aborted) return;
+    const now = performance.now();
+    const present = tracks.filter(t => t.file);
+    if (!present.length || present.some(t => t.player.ready())) {
+      instant += Math.round((now-tickAt)*Number(speed.value));
+      if (instant >= last) {
+        instant = last;
+        toggle(false,true);
+        return;
+      }
+      advance(true);
+      paint();
+    }
+    tickAt = now;
+    timer = setTimeout(tick,40);
+  }
+  let resume = false;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      resume = playing;
+      toggle(false);
+      for (const t of tracks) t.player.stop();
+    } else toggle(resume,true);
+  }, {signal});
+  signal.addEventListener('abort', () => clearTimeout(timer),{once:true});
+  focus(active.camera.id);
+  const latest = active.files.at(-1) || available.map(t => t.files.at(-1)).sort((a,b) => b.start-a.start)[0];
+  const at = previous?.at ?? state.at;
+  const event = at != null && !previous && active.events.find(e => e.start === at && e.video);
+  const linked = event && active.files.find(f => f.id === event.video);
+  seek(at == null ? latest?.start ?? start : Math.max(at,linked?.start ?? start),
+    previous?.playing ?? (at != null && (!!linked || !!locate(active.files,at).file)),false);
+  return {node,warning,focus,position:() => ({at:available.length ? instant : null,playing,span:chart.span()})};
 }
 
 export function archiveView(ctx) {
-  const {root, interval, state, el, signal, request, empty, btn} = ctx;
-  const bounds = interval(), params = query(state.camera,bounds);
-  root.append(el('p',{},'Загрузка записей…'));
-  async function load() {
-    try {
-      const [files, events] = await Promise.all([
-        request('archive' + params,{signal}), request('events' + params,{signal}).catch(() => null),
-      ]);
-      if (signal.aborted) return;
-      if (!files.length) {
-        root.replaceChildren(empty('За этот день нет записей', null, btn('Обновить',ctx.render,'refresh'), 'archive'));
-        return;
-      }
-      library(ctx,bounds,files.sort((a,b) => a.start-b.start),events || []);
-      if (!events) root.prepend(el('p',{class:'warning'},'Не удалось загрузить метки событий'));
-    } catch { retry(ctx,'Не удалось загрузить архив'); }
+  const {root,el,state,action,btn,signal,request,ordered} = ctx;
+  const cameras = ordered(), bounds = ctx.interval(), pageSize = 9;
+  const stored = state.prefs.archiveCameras;
+  let selected = Array.isArray(stored) && stored.includes(state.camera) ?
+    cameras.filter(c => stored.includes(c.id)) : [ctx.current()];
+  let current, libraryView, worker, visible = [], position;
+  const body = el('div',{});
+  const summary = el('summary',{});
+  const choices = cameras.map(c => ctx.check(c.name,false, () => {
+    apply.disabled = !choices.some(label => label.firstChild.checked);
+  }));
+  const apply = btn('Применить',() => choose(cameras.filter((_,i) => choices[i].firstChild.checked)), 'check','primary');
+  const picker = el('details',{class:'archive-picker'},summary,
+    el('div',{class:'card'},el('div',{class:'archive-checks'},choices),
+      el('div',{class:'row between wrap'},btn('Отмена', () => { picker.open = false; }),apply)));
+  function syncChoices() {
+    choices.forEach((label,i) => { label.firstChild.checked = selected.includes(cameras[i]); });
+    apply.disabled = false;
   }
+  picker.ontoggle = syncChoices;
+  const modes = {one:[1,'Одна камера'],two:[2,'Две камеры'],four:[4,'Четыре камеры'],all:[Infinity,'Все камеры']};
+  const buttons = Object.entries(modes).map(([id,[n,label]]) => {
+    const button = action(id,label,() => {
+      const first = cameras.findIndex(c => c.id === state.camera);
+      choose(n === Infinity ? cameras : cameras.slice(first).concat(cameras.slice(0,first)).slice(0,n));
+    });
+    button.disabled = Number.isFinite(n) && n > cameras.length;
+    return button;
+  });
+  const pager = el('div',{class:'row tight'});
+  const bar = el('div',{class:'row wrap between archive-bar'},picker,el('div',{class:'row tight segmented'},buttons),pager);
+  root.replaceChildren(cameras.length > 1 ? bar : el('div',{}),body);
+  function choose(list) {
+    if (!list.length) return;
+    picker.open = false;
+    selected = list;
+    ctx.preference('archiveCameras',selected.map(c => c.id));
+    if (!selected.some(c => c.id === state.camera)) ctx.setArchiveCamera(selected[0].id);
+    load();
+  }
+  function selectCamera(id) {
+    const camera = cameras.find(c => c.id === id);
+    if (!camera) return;
+    if (libraryView && visible.includes(camera)) libraryView.focus(id);
+    else {
+      ctx.setArchiveCamera(id);
+      if (!selected.includes(camera)) choose([camera]);
+      else load();
+    }
+  }
+  async function load() {
+    if (signal.aborted) return;
+    if (libraryView) position = libraryView.position();
+    worker?.abort();
+    worker = new AbortController();
+    const local = worker.signal;
+    libraryView = null;
+    current = selected.findIndex(c => c.id === state.camera);
+    const offset = Math.floor(current/pageSize)*pageSize;
+    visible = selected.slice(offset,offset+pageSize);
+    summary.textContent = 'Камеры · '+selected.length+' из '+cameras.length;
+    syncChoices();
+    buttons.forEach((button,i) => {
+      const n = Object.values(modes)[i][0];
+      button.setAttribute('aria-pressed',String(selected.length === (n === Infinity ? cameras.length : n) &&
+        (n === Infinity || selected.length < cameras.length)));
+    });
+    pager.hidden = selected.length <= pageSize;
+    if (!pager.hidden) {
+      const back = action('prev','Предыдущие камеры',() => selectCamera(selected[offset-pageSize].id));
+      const next = action('next','Следующие камеры',() => selectCamera(selected[offset+pageSize].id));
+      back.disabled = offset === 0;
+      next.disabled = offset+pageSize >= selected.length;
+      pager.replaceChildren(back,el('small',{},(offset+1)+'–'+(offset+visible.length)+' из '+selected.length),next);
+    }
+    body.replaceChildren(el('p',{},'Загрузка записей…'));
+    // Keep requests below the shared storage limit. Only visible tiles hold
+    // media resources, even on installations with dozens of cameras.
+    const tracks = visible.map(camera => ({camera,files:[],events:[]}));
+    let cursor = 0;
+    async function read() {
+      while (!local.aborted && cursor < tracks.length) {
+        const t = tracks[cursor++];
+        const params = query(t.camera.id,bounds);
+        try {
+          t.files = await request('archive'+params,{signal:local});
+          if (local.aborted) return;
+          try { t.events = await request('events'+params,{signal:local}); }
+          catch { t.missingEvents = true; }
+        } catch { t.failed = true; }
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(3,tracks.length)},read));
+    if (local.aborted) return;
+    if (tracks.every(t => t.failed)) {
+      body.replaceChildren(ctx.empty('Не удалось загрузить архив',null,btn('Повторить',load,'refresh'),'gap'));
+      return;
+    }
+    libraryView = library({...ctx,signal:local},tracks,bounds,position,load);
+    body.replaceChildren(libraryView.node);
+    if (libraryView.warning) body.prepend(libraryView.warning);
+  }
+  signal.addEventListener('abort', () => worker?.abort(),{once:true});
   load();
+  return {selectCamera};
 }
 
 export function activityView(ctx) {

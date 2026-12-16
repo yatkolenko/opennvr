@@ -30,7 +30,15 @@ button,.button,select,input:not([type=checkbox]) {
   min-height: 44px;
 }
 select,input:not([type=checkbox]) { background-color: #0e141b; width: 100% }
-select { cursor: pointer; text-overflow: ellipsis; padding-right: 6px }
+select {
+  appearance: none; -webkit-appearance: none; cursor: pointer;
+  white-space: nowrap; text-overflow: ellipsis; padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3 6 5 5 5-5' fill='none' stroke='%23b3c5d5' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-size: 16px; background-position: right 12px center;
+}
+@media (forced-colors: active) {
+  select { appearance: auto; background-image: none }
+}
 input[type=range] { padding: 0; cursor: pointer }
 input[type=checkbox] { width: 18px; height: 18px; flex-shrink: 0; margin: 0 }
 input[type=date],input[type=time] { font-variant-numeric: tabular-nums }
@@ -132,7 +140,7 @@ header {
   display: grid; grid-template-columns: 1fr minmax(164px, 280px) auto;
   align-items: center; gap: 12px; padding: var(--pad) 0;
 }
-header select,.datebar { background: var(--surface); border-radius: 12px; height: 46px; border: 1px solid var(--edge) }
+header select,.datebar { background-color: var(--surface); border-radius: 12px; height: 46px; border: 1px solid var(--edge) }
 .datebar { display: flex; align-items: center; gap: 0; overflow: visible }
 .datebar input[type=date] { background: transparent; padding: 0 4px; width: 152px; text-align: center; height: 44px; border: 0 }
 #network { margin-bottom: 14px; flex-wrap: wrap }
@@ -246,6 +254,15 @@ details[open] > .stack { padding-bottom: 6px }
 .config-row:last-child { padding-bottom: 0; border-bottom: none }
 .config-row strong { display: block; margin-bottom: 3px; font-weight: 600 }
 .config-row.event { flex-wrap: wrap; padding: 14px 10px }
+.account-row { flex-wrap: wrap }
+.account-row > div:first-child { flex: 1 1 150px; min-width: 0 }
+.account-row strong span { color: var(--teal) }
+.account-row .row { gap: 6px }
+.account-row button { padding: 8px 10px; font-size: 14px }
+.account-row .glyph { width: 18px }
+button.remove-account { color: var(--red) }
+dialog button.remove-account { background: #48262e; border-color: #88434f; color: #ffced2 }
+dialog > form + button { margin-top: 12px }
 progress { width: 100%; height: 12px }
 dialog { width: min(558px,calc(100vw - 24px)); max-width: none; padding: clamp(16px,3vw,26px); max-height: calc(94dvh - env(safe-area-inset-bottom)) }
 dialog::backdrop { background: #02060bc9; backdrop-filter: blur(4px) }
@@ -289,7 +306,7 @@ dialog > .row { margin-bottom: 16px }
 @media (max-width: 980px) {
   .columns { grid-template-columns: minmax(0,1fr) }
   .system-grid > :last-child { display: contents }
-  .system-grid .total-storage { order: -1 }
+  .system-grid .total-storage,.system-grid .profile,.alert-settings { order: -1 }
   header { grid-template-columns: 1fr 240px; padding-top: 16px }
   header h1 { grid-column: 1/-1 }
   .grid { grid-template-columns: repeat(2,minmax(0,1fr)) }
@@ -330,7 +347,11 @@ dialog > .row { margin-bottom: 16px }
 @media (max-width: 520px) {
   :root { --pad: 12px; --round: 13px }
   header { grid-template-columns: minmax(0,1fr) minmax(144px,47%); gap: 8px }
-  header select { padding: 8px }
+  select { background-position: right 9px center; padding-right: 31px }
+  header select { padding: 8px 31px 8px 10px }
+  .account-row .row { width: 100% }
+  .account-row button { flex: 1; padding-inline: 5px }
+  .account-row .glyph { display: none }
   .datebar button { display: none }
   .datebar input[type=date] { width: 100%; min-width: 0; padding: 0 6px; text-align: center }
   .datebar input::-webkit-date-and-time-value { text-align: center }
@@ -365,4 +386,115 @@ dialog > .row { margin-bottom: 16px }
   button.tab { font-size: 9.5px }
   .player-controls:not(.live-controls) { padding: 6px }
   .field input { padding: 8px }
+}
+
+/* Synchronized archive players and timeline */
+.archive-bar { margin-bottom: 14px; gap: 8px }
+.archive-picker { min-width: 0; border-top: 0; padding: 0 }
+.archive-picker[open] { flex: 1 1 100% }
+.archive-picker summary { min-height: 44px; padding: 11px 12px; font-weight: 580 }
+.archive-picker .card { padding: 12px }
+.archive-checks {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(204px,100%),1fr));
+  max-height: 40dvh; overflow-y: auto; margin-bottom: 10px
+}
+.archive-checks .check { padding: 4px; min-height: 44px; overflow-wrap: anywhere }
+.archive-grid { gap: 4px; background: var(--bg); padding: 4px }
+.archive-grid.one { grid-template-columns: minmax(0,1fr); padding: 0 }
+.archive-tile {
+  display: block; position: relative; border: 0; border-radius: 6px; padding: 0;
+  width: 100%; color: var(--ink); background: #06080b
+}
+.archive-tile:focus-visible { outline-offset: -3px }
+.archive-grid:not(.one) .archive-tile[aria-pressed=true]::after {
+  content: ''; position: absolute; inset: 0; border: 2px solid var(--teal);
+  border-radius: inherit; pointer-events: none
+}
+.archive-grid:not(.one) .screen { max-height: max(136px,29dvh) }
+.archive-grid.all .screen { max-height: max(108px,20dvh) }
+.archive-grid:not(.one) .screen-note { font-size: 13px; padding: 4px 8px }
+.archive-caption { display: block; text-align: left; font-size: 13px; padding: 6px 10px }
+.archive-grid .shot-time { font-size: 12px; left: 6px; right: auto; bottom: 5px }
+.archive-player:fullscreen { overflow-y: auto; background: var(--bg) }
+.archive-player:fullscreen .one .screen { max-height: calc(100dvh - 100px) }
+.archive-player:fullscreen .archive-grid:not(.one) .screen { max-height: max(140px,34dvh) }
+.archive-player:fullscreen .archive-grid.all .screen { max-height: max(110px,22dvh) }
+.archive-videos > input[type=range] { width: calc(100% - 32px); margin: 0 16px }
+.archive-player .playback-options { margin-top: 8px }
+.archive-navigation > .legend { padding: 12px 16px; border-top: 1px solid var(--edge) }
+.archive-navigation,.archive-videos { min-width: 0 }
+.archive-navigation .legend .grow { min-width: min(165px,100%) }
+.transport-bar .square.transport { color: #042723; background: var(--teal); border-radius: 50% }
+.transport-bar .archive-time {
+  background: transparent; padding: 0 6px; border: 0; font-variant-numeric: tabular-nums; font-weight: 650;
+  text-decoration: underline dotted var(--muted); text-underline-offset: 4px
+}
+.archive-chart { padding-top: 0 }
+.archive-scale { --names: clamp(90px,22%,154px) }
+.archive-axis { position: relative }
+.archive-scale.many .archive-axis { margin-left: var(--names) }
+.archive-ruler { display: block; cursor: grab; width: 100%; height: 36px }
+.archive-ruler:active { cursor: grabbing }
+.seek-tip {
+  position: absolute; top: 0; transform: translateX(-50%); pointer-events: none;
+  padding: 5px 8px; border-radius: 7px; color: var(--ink); background: var(--raised);
+  font-size: 13px; font-variant-numeric: tabular-nums
+}
+.archive-lanes { display: flex; align-items: flex-start }
+.lane-names { flex: 0 0 var(--names); min-width: 0 }
+.lane-names button {
+  display: block; width: 100%; height: 44px; font-size: 13px; text-align: left;
+  border: none; background: transparent; padding: 0 8px; border-radius: 5px
+}
+.lane-names button:focus-visible { outline-offset: -3px }
+.archive-chart .track-box { flex: 1; min-width: 0; cursor: crosshair }
+.archive-chart .track-box,.archive-ruler { touch-action: pan-y; user-select: none }
+.archive-chart .cursor { opacity: .8 }
+.archive-chart .track,.archive-chart .cursor,.archive-chart input.scrub { height: 100% }
+.archive-chart .track { display: block }
+.archive-chart input.scrub { pointer-events: none }
+.archive-chart .legend { gap: 4px 14px }
+.archive-chart .legend > span { min-height: 22px }
+.scale-tools { justify-content: center; flex-wrap: wrap }
+.scale-tools select { width: 132px; text-align: center }
+.archive-grid.all { grid-template-columns: repeat(3,minmax(0,1fr)) }
+.multi-archive { grid-template-columns: minmax(0,1fr) }
+.multi-archive .clips .scroll-list {
+  grid-template-columns: repeat(auto-fit,minmax(min(204px,100%),1fr)); display: grid; gap: 6px; max-height: 38dvh
+}
+.multi-archive .list-row { margin: 0 }
+@media (min-width: 1000px) {
+  .multi-archive .archive-player {
+    display: grid; grid-template-columns: minmax(0,1.56fr) minmax(401px,1fr); align-items: start
+  }
+  .multi-archive .archive-navigation { padding-top: 12px }
+  .multi-archive .archive-axis { margin-top: 5px }
+  .multi-archive .archive-videos { border-right: 1px solid var(--edge) }
+}
+@media (max-width: 780px) {
+  .archive-chart { padding-inline: 10px }
+  .archive-grid:not(.one) .screen-note { font-size: 12px }
+  .archive-grid .shot-time { font-size: 10px; padding: 2px 3px; bottom: 2px; left: 2px }
+  .archive-caption { font-size: 12px; padding: 6px 8px }
+  .archive-bar { gap: 4px; margin-bottom: 10px }
+  .archive-picker summary { padding-inline: 4px }
+  .archive-grid .archive-tile { min-height: 0 }
+  .archive-player .playback-options,.archive-navigation > .legend { padding-inline: 10px }
+  .archive-player .playback-options button { padding: 8px }
+  .archive-player .playback-options { font-size: 13px }
+  .archive-scale { --names: 84px }
+  .lane-names button { padding-inline: 5px; font-size: 12px }
+}
+@media (max-width: 440px) {
+  .archive-bar { justify-content: center }
+  .archive-bar .archive-picker { flex-grow: 1 }
+  .archive-bar .segmented { margin-left: auto }
+  .archive-chart .legend { font-size: 12px }
+  .scale-tools select { width: 108px; padding-left: 5px; font-size: 13px }
+  .transport-bar .archive-time { padding-left: 4px }
+  .transport-bar select { padding-left: 7px; font-size: 14px }
+}
+@media (max-width: 380px) {
+  .archive-player .transport-bar,.archive-player .scale-tools { justify-content: center }
+  .archive-player .legend .grow { flex-basis: 100% }
 }

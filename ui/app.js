@@ -276,6 +276,20 @@ function navigate(section, camera = state.camera, at = null) {
   history.replaceState(null, '', '#' + section + '?' + hash);
   render();
 }
+// Switching the focused tile must not tear down the other archive players.
+function setArchiveCamera(id) {
+  if (state.section !== 'archive' || !state.cameras.some(c => c.id === id)) return;
+  state.camera = id;
+  state.at = null;
+  if (id !== state.prefs.current) preference('current', id);
+  byId('camera').value = id;
+  history.replaceState(null, '', '#archive?' + new URLSearchParams({day:state.day, camera:id}));
+}
+function chooseCamera(event) {
+  const id = event.target.value;
+  if (state.section === 'archive' && view?.selectCamera) view.selectCamera(id);
+  else navigate(state.section, id);
+}
 function followLink() {
   const [section, params] = location.hash.slice(1).split('?');
   const query = new URLSearchParams(params);
@@ -303,7 +317,7 @@ function shell() {
     tab.id = 'tab-' + id;
     return tab;
   }));
-  const camera = el('select', {id:'camera', 'aria-label':'Камера', onchange:e => navigate(state.section, e.target.value)});
+  const camera = el('select', {id:'camera', 'aria-label':'Камера', onchange:chooseCamera});
   const date = input('date', {id:'date', min:'1970-01-02', max:'9999-12-30', 'aria-label':'Дата', onchange:e => setDay(e.target.value)});
   app.replaceChildren(el('div', {class:'shell'},
     el('aside', {}, brand(), nav,
@@ -334,7 +348,7 @@ function render() {
   byId('date').value = state.day;
   const ctx = {
     root, signal:screen.signal, state, el, btn, action, field, check, select, empty, icon,
-    request, post, toast, preference, current, ordered, navigate, render, interval,
+    request, post, toast, preference, current, ordered, navigate, render, interval, setArchiveCamera,
     time, stamp, day, status, modes, eventNames, cameraEditor, refresh,
   };
   if (!current() && !['system','alerts'].includes(section)) {
@@ -499,30 +513,38 @@ function cameraEditor(camera, section) {
   } else if (section === 'quota') quota.focus();
   else name.focus();
 }
-function changePassword() {
-  if (!state.user?.admin) return;
-  const {box, close, signal} = modal('Сменить пароль');
-  const account = input('text', {name:'username', value:state.user.name, readonly:true, autocomplete:'username'});
-  const current = passwordInput(false, 'current_password');
+function newPassword(signal) {
   const next = passwordInput(true, 'new_password');
   const confirm = passwordInput(true, 'confirm_password');
-  const reset = () => { current.value = next.value = confirm.value = ''; };
-  signal.addEventListener('abort', reset, {once:true});
-  const form = formWithSubmit('Сохранить пароль', async () => {
+  signal.addEventListener('abort', () => { next.value = confirm.value = ''; }, {once:true});
+  function read() {
     if (next.value !== confirm.value) {
       confirm.focus();
       throw new Error('Пароли не совпадают. Повторите новый пароль.');
-    }
-    if (current.value === next.value) {
-      next.focus();
-      throw new Error('Новый пароль должен отличаться от текущего.');
     }
     if ([...next.value].length < 12) {
       next.focus();
       throw new Error('Введите не менее 12 символов.');
     }
+    return next.value;
+  }
+  const fields = [field('Новый пароль', next, 'От 12 до 128 символов'), field('Повторите новый пароль', confirm)];
+  return {fields, read, next};
+}
+function changePassword() {
+  const {box, close, signal} = modal('Сменить пароль');
+  const account = input('text', {name:'username', value:state.user.name, readonly:true, autocomplete:'username'});
+  const current = passwordInput(false, 'current_password');
+  const password = newPassword(signal);
+  signal.addEventListener('abort', () => { current.value = ''; }, {once:true});
+  const form = formWithSubmit('Сохранить пароль', async () => {
+    const value = password.read();
+    if (current.value === value) {
+      password.next.focus();
+      throw new Error('Новый пароль должен отличаться от текущего.');
+    }
     try {
-      await post('password', {current_password:current.value, new_password:next.value});
+      await post('password', {current_password:current.value, new_password:value});
     } catch (e) {
       current.value = '';
       if (e.status === 403) {
@@ -531,48 +553,139 @@ function changePassword() {
       }
       throw e;
     }
-    reset();
     if (!signal.aborted) close();
     if (state.user) {
+      // Reload the owner's new account revision before any further edits.
+      if (state.user.admin && state.section === 'system') render();
       toast('Пароль изменён. Остальные сеансы завершены.');
       // Changing the password revokes all push subscriptions. Only this
       // authenticated browser can restore its existing subscription now.
       syncAlerts(true);
     }
-  }, field('Владелец', account), field('Текущий пароль', current),
-  field('Новый пароль', next, 'От 12 до 128 символов'), field('Повторите новый пароль', confirm),
+  }, field('Имя пользователя', account), field('Текущий пароль', current), ...password.fields,
   el('small', {}, 'Этот сеанс останется открытым. На других устройствах для получения уведомлений потребуется войти заново.'));
   box.append(form);
   current.focus();
 }
-function userEditor(user) {
-  const {box, close} = modal(user ? 'Доступ к камерам' : 'Новый пользователь');
-  const name = nameInput(), password = passwordInput();
-  if (user) {
-    name.value = user.name;
-    name.readOnly = true;
-    password.required = false;
+function viewerScope(user, onChange) {
+  const cams = ordered();
+  const ids = new Set(user?.cameras || []);
+  const all = cams.length > 0 && cams.every(c => ids.has(c.id));
+  const options = {selected:'Выбранные камеры', all:'Все текущие камеры', owner:'Полные права'};
+  const scope = select('Права доступа', options, user?.admin ? 'owner' : all ? 'all' : 'selected', update);
+  const hint = el('small', {role:'status'});
+  const choices = el('fieldset', {}, el('legend', {}, 'Камеры для просмотра'),
+    cams.map(c => check(c.name, ids.has(c.id), e => {
+      if (e.target.checked) ids.add(c.id);
+      else ids.delete(c.id);
+    })), !cams.length && el('small', {}, 'Камер пока нет. Доступ можно настроить позже.'));
+  function update() {
+    choices.hidden = scope.value !== 'selected';
+    hint.className = scope.value === 'owner' ? 'warning' : '';
+    hint.textContent = {
+      selected:'Зритель видит эфир, архив и события отмеченных камер. Без отметок камеры будут недоступны.',
+      all:'Зритель видит эфир, архив и события всех текущих камер. Доступ к новым камерам нужно дать отдельно.',
+      owner:'Владелец управляет всеми камерами, в том числе новыми, архивом и пользователями. Он может изменить ваш пароль или удалить ваш аккаунт.',
+    }[scope.value];
+    onChange(scope.value === 'owner');
   }
-  const access = new Set(user?.cameras || []);
-  const checks = ordered().map(c => check(c.name, access.has(c.id), e => {
-    if (e.target.checked) access.add(c.id);
-    else access.delete(c.id);
-  }));
-  box.append(formWithSubmit('Сохранить', async () => {
-    await post('users', {name:name.value.trim(), password:password.value, cameras:[...access]});
-    close();
-    render();
-  }, field('Имя пользователя', name), field('Новый пароль', password, user ? 'Оставьте пустым, чтобы сохранить пароль' : 'От 12 до 128 символов'),
-  el('fieldset', {}, el('legend', {}, 'Доступ к камерам'), checks)));
-  if (user) box.append(btn('Закрыть доступ', async () => {
-    if (!confirm('Удалить пользователя ' + user.name + '?')) return;
-    try {
-      await post('users/remove', {name:user.name});
-      close();
-      render();
-    } catch (e) { box.append(el('p', {class:'error'}, e.message)); }
-  }, 'unlock', 'danger'));
+  function read() {
+    const admin = scope.value === 'owner';
+    const cameras = cams.filter(c => !admin && (scope.value === 'all' || ids.has(c.id))).map(c => c.id);
+    if (user && admin === user.admin && cameras.length === user.cameras.length &&
+        cameras.every(id => user.cameras.includes(id))) throw new Error('Права доступа не изменились.');
+    return {admin, cameras};
+  }
+  update();
+  return {fields:[field('Права доступа', scope), hint, choices], read};
 }
+function userEditor(user, mode = 'access') {
+  const deleting = mode === 'remove', reset = mode === 'password';
+  const self = user?.name === state.user.name;
+  const title = !user ? 'Новый пользователь' : deleting ? 'Удалить аккаунт?' :
+    reset ? 'Задать новый пароль' : 'Изменить права';
+  const {box, close, signal} = modal(title);
+  const name = input('text', {...cameraField, required:true, maxlength:64, name:'account'});
+  const password = (!user || reset) && newPassword(signal);
+  const current = passwordInput(false, 'current_password');
+  const verify = field('Ваш пароль', current, 'Подтвердите действие паролем аккаунта «' + state.user.name + '».');
+  signal.addEventListener('abort', () => { current.value = ''; }, {once:true});
+  function requirePassword(admin) {
+    verify.hidden = current.disabled = !(admin || user?.admin);
+    if (current.disabled) current.value = '';
+  }
+  requirePassword(false);
+  const scope = !deleting && !reset && viewerScope(user, requirePassword);
+  const notice = self ? deleting ?
+    'Вы потеряете доступ к системе. Все ваши сеансы завершатся, а подписки на уведомления будут удалены. Записи и настройки камер сохранятся.' :
+    'После смены прав вы выйдете из системы и потеряете доступ к управлению. Вернуть полные права сможет другой владелец.' :
+    deleting ? 'Пользователь потеряет доступ ко всем камерам. Записи и настройки камер сохранятся.' :
+    'Все сеансы этого пользователя завершатся. Для получения уведомлений ему потребуется войти заново.';
+  const refreshList = btn('Обновить список', () => { close(); render(); }, 'refresh');
+  refreshList.hidden = true;
+  const label = deleting ? 'Удалить аккаунт' : reset ? 'Сохранить пароль' : user ? 'Сохранить права' : 'Создать аккаунт';
+  const form = formWithSubmit(label, async () => {
+    const data = {name:user?.name ?? name.value.trim(), revision:user?.revision};
+    if (!deleting) {
+      data.password = password ? password.read() : '';
+      Object.assign(data, reset ? {admin:user.admin, cameras:user.cameras} : scope.read());
+    }
+    if (!current.disabled) data.current_password = current.value;
+    try {
+      await post(deleting ? 'users/remove' : 'users', data);
+    } catch (e) {
+      current.value = '';
+      if (e.status === 403 && !current.disabled) {
+        current.focus();
+        throw new Error('Неверный пароль вашего аккаунта.');
+      }
+      if (e.status === 409 && !user) throw new Error('Имя уже занято. Выберите другое.');
+      if (e.status === 412 || e.status === 409) {
+        refreshList.hidden = false;
+        throw new Error(e.status === 409 ? 'В системе должен остаться хотя бы один владелец.' :
+          'Данные пользователя изменились. Обновите список и проверьте права.');
+      }
+      throw e;
+    }
+    if (!signal.aborted) close();
+    if (self) {
+      if (deleting && state.user) {
+        try { localStorage.removeItem(preferenceKey()); } catch { /* Storage may be disabled. */ }
+      }
+      history.replaceState(null, '', location.pathname);
+      login(false, deleting ? 'Ваш аккаунт удалён.' : 'Ваши права изменены. Войдите заново.');
+    } else if (state.user) {
+      if (state.section === 'system') render();
+      toast(deleting ? 'Аккаунт удалён' : reset ? 'Пароль изменён' : user ? 'Права обновлены' : 'Аккаунт создан');
+    }
+  }, user ? el('strong', {}, user.name) : field('Имя пользователя', name),
+  ...(password ? password.fields : []), ...(scope ? scope.fields : []),
+  user && el('small', {class:self || deleting ? 'warning' : ''}, notice), verify);
+  if (deleting) form.querySelector('button[type=submit]').className = 'remove-account';
+  form.autocomplete = 'off';
+  box.append(form, refreshList);
+  if (!user) name.focus();
+  else if (reset) password.next.focus();
+}
+function userSettings(users) {
+  const owners = users.filter(u => u.admin).length;
+  const rows = users.map(user => {
+    const self = state.user.name === user.name;
+    const last = user.admin && owners === 1;
+    const role = user.admin ? 'Владелец · полные права' : 'Зритель · доступно камер ' + user.cameras.length;
+    const rights = btn('Права', () => userEditor(user), 'edit');
+    const remove = btn('Удалить', () => userEditor(user, 'remove'), null, 'remove-account');
+    remove.disabled = rights.disabled = last;
+    return el('div', {class:'config-row account-row'},
+      el('div', {}, el('strong', {}, user.name, self && el('span', {}, ' · вы')), el('small', {}, role)),
+      el('div', {class:'row wrap'}, rights, btn('Пароль', self ? changePassword : () => userEditor(user, 'password'), 'lock'), remove),
+      last && el('small', {}, 'Чтобы удалить этот аккаунт или изменить его права, сначала назначьте другого владельца.'));
+  });
+  return el('section', {class:'card user-settings'},
+    el('div', {class:'row between wrap'}, el('h2', {}, 'Пользователи'),
+      btn('Добавить', () => userEditor(), 'add')), rows);
+}
+
 function cameraSettings() {
   const order = ordered();
   function move(i, step) {
@@ -673,9 +786,9 @@ function systemView({root, signal}) {
   }, 'download');
   install.hidden = !installPrompt;
   install.id = 'install';
-  const profile = el('section', {class:'card stack'}, el('h2', {}, 'Профиль'),
+  const profile = el('section', {class:'card stack profile'}, el('h2', {}, 'Профиль'),
     el('div', {class:'row between wrap'}, el('span', {}, state.user.name), btn('Выйти', logout, 'exit')),
-    state.user.admin && btn('Сменить пароль', changePassword, 'lock'),
+    btn('Сменить пароль', changePassword, 'lock'),
     field('Часовой пояс', tz), install);
   const list = cameraSettings();
   const left = el('div', {class:'stack'}, list);
@@ -703,12 +816,7 @@ function systemView({root, signal}) {
   if (state.user.admin) {
     loadStorage();
     request('users', {signal}).then(users => {
-      const rows = users.map(u => el('div', {class:'config-row'},
-        el('div', {}, el('strong', {}, u.name), el('small', {}, u.admin ? 'Владелец' : 'Камер доступно ' + u.cameras.length)),
-        !u.admin && action('edit','Изменить доступ', () => userEditor(u))));
-      left.append(el('section', {class:'card'},
-        el('div', {class:'row between wrap'}, el('h2', {}, 'Пользователи'),
-          btn('Добавить', () => userEditor(), 'add')), rows));
+      if (!signal.aborted) left.append(userSettings(users));
     }).catch(() => retry(left));
   }
   return {update() {
@@ -724,8 +832,22 @@ function systemView({root, signal}) {
   }};
 }
 
-function canNotify() { return 'Notification' in window && isSecureContext; }
+function canNotify() { return isSecureContext && typeof window.Notification?.requestPermission === 'function'; }
 function permitted() { return canNotify() && Notification.permission === 'granted'; }
+function permissionHint() {
+  const ios = 'standalone' in navigator || /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isSecureContext) return 'Для уведомлений откройте OpenNVR по HTTPS с действующим сертификатом.';
+  if (ios && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches) {
+    return 'На iPhone и iPad откройте эту страницу в Safari. Нажмите «Поделиться» → «На экран Домой», добавьте OpenNVR и запустите его с иконки. В разделе «Уведомления» разрешите оповещения и включите доставку в фоне.';
+  }
+  if (!canNotify()) return ios ? 'Для уведомлений нужна iOS или iPadOS 16.4 или новее. Запустите OpenNVR с экрана «Домой».'
+    : 'В этом браузере уведомления недоступны. Вы можете просматривать события в журнале.';
+  if (Notification.permission === 'denied') return ios ?
+    'Разрешите уведомления в «Настройки» → «Уведомления» → OpenNVR и вернитесь в приложение.' :
+    'Разрешите уведомления для этого сайта в настройках браузера и вернитесь на страницу.';
+  return '';
+}
 async function notify(title, options) {
   const reg = await navigator.serviceWorker?.getRegistration();
   if (reg?.active && reg.scope === new URL('./',location.href).href) return reg.showNotification(title, options);
@@ -749,16 +871,17 @@ async function registration() {
 function saveAlerts(patch) {
   preference('alerts', {...(state.prefs.alerts || {}), ...patch});
 }
-async function subscribe(create) {
-  const scope = session.signal;
+// Load the key in advance so the tap itself calls PushManager.subscribe().
+// Safari can lose the user gesture if it has to wait for a network request.
+async function preparePush(signal) {
   const manager = await registration();
-  let subscription = await manager.getSubscription();
-  if (!subscription && create) {
-    const {key} = await request('push');
-    if (scope.aborted) return;
-    const bytes = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
-    subscription = await manager.subscribe({userVisibleOnly:true, applicationServerKey:bytes});
-  }
+  const {key} = await request('push', {signal});
+  const bytes = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+  return () => manager.subscribe({userVisibleOnly:true, applicationServerKey:bytes});
+}
+async function subscribe(pending) {
+  const scope = session.signal;
+  const subscription = pending ? await pending : await (await registration()).getSubscription();
   if (scope.aborted) return;
   if (!subscription) {
     saveAlerts({device:null});
@@ -781,7 +904,7 @@ function syncAlerts(revoked = false) {
   clearTimeout(syncTimer);
   syncTimer = setTimeout(async () => {
     if (signal.aborted || !state.prefs.alerts?.device) return;
-    try { await subscribe(false); }
+    try { await subscribe(); }
     catch {
       if (signal.aborted) return;
       if (revoked) {
@@ -834,51 +957,94 @@ function alertsView({root, signal}) {
   function saveQuiet() { set({start:start.value, end:end.value}); }
   start.onchange = end.onchange = saveQuiet;
   const enabled = permitted() && cfg.enabled;
-  const warning = el('p', {class:'warning', role:'status'});
+  const hint = permissionHint();
+  const canEnable = enabled && !cfg.device && canPush() && !hint;
+  const warning = el('p', {class:'warning', role:'status'}, hint);
+  const permission = canNotify() && Notification.permission;
+  let requesting = false;
+  function checkPermission() {
+    if (!document.hidden && !requesting && permission !== (canNotify() && Notification.permission)) render();
+  }
+  window.addEventListener('focus', checkPermission, {signal});
+  document.addEventListener('visibilitychange', checkPermission, {signal});
   const activate = btn(enabled || cfg.device ? 'Отключить оповещения' : 'Включить оповещения', async () => {
-    activate.disabled = true;
+    activate.disabled = requesting = true;
     try {
       if (enabled || cfg.device) await disableAlerts();
       else {
-        if ((await Notification.requestPermission()) !== 'granted') {
-          warning.textContent = 'Разрешите уведомления в настройках браузера.';
+        const result = permitted() ? 'granted' : await Notification.requestPermission();
+        if (signal.aborted) return;
+        if (result !== 'granted') {
+          warning.textContent = permissionHint() || 'Разрешение не получено. Нажмите «Включить оповещения» ещё раз.';
           return;
         }
-        if (signal.aborted) return;
         saveAlerts({enabled:true});
       }
       if (!signal.aborted) render();
-    } catch { warning.textContent = 'Не удалось изменить настройку. Попробуйте ещё раз.'; }
-    finally { activate.disabled = false; }
+    } catch { warning.textContent = permissionHint() || 'Не удалось изменить настройку. Попробуйте ещё раз.'; }
+    finally { activate.disabled = requesting = false; }
   }, 'alerts', enabled ? '' : 'primary');
-  activate.disabled = !canNotify() && !cfg.device;
-  if (!canNotify()) warning.textContent = 'Для оповещений нужен браузер с поддержкой уведомлений и HTTPS.';
+  activate.disabled = Boolean(hint && !cfg.device && !enabled);
+  let startPush;
   const background = btn('Включить в фоне', async () => {
-    background.disabled = true;
+    if (!startPush) { prepare(); return; }
+    activate.disabled = background.disabled = test.disabled = true;
+    warning.textContent = '';
     try {
-      await subscribe(true);
-      if (!signal.aborted) render();
-    } catch {
-      warning.textContent = 'Фоновая доставка недоступна. Уведомления в открытой вкладке продолжают работать.';
+      await subscribe(startPush());
+      if (!signal.aborted) {
+        render();
+        toast('Фоновая доставка включена. Нажмите «Проверить доставку».');
+      }
+    } catch (e) {
+      warning.textContent = permissionHint() || (e.status === 503 ?
+        'На сервере недоступна фоновая доставка. Повторите попытку позже.' :
+        'Не удалось включить фоновую доставку. Проверьте подключение к интернету и разрешения.');
+    } finally { activate.disabled = background.disabled = test.disabled = false; }
+  }, null, 'primary');
+  async function prepare() {
+    background.disabled = true;
+    background.textContent = 'Подключение…';
+    warning.textContent = '';
+    try {
+      startPush = await preparePush(signal);
+      background.textContent = 'Включить в фоне';
+    } catch (e) {
+      background.textContent = 'Повторить подключение';
+      warning.textContent = e.status === 503 ? 'На сервере недоступна фоновая доставка. Повторите попытку позже.' :
+        'Не удалось подготовить фоновую доставку. Проверьте подключение и перезагрузите страницу.';
     } finally { background.disabled = false; }
-  });
-  const test = btn('Проверить', async () => {
+  }
+  const test = btn(cfg.device ? 'Проверить доставку' : 'Проверить на устройстве', async () => {
+    warning.textContent = '';
+    test.disabled = true;
     try {
       if (cfg.device) {
         await post('push',{action:'test',id:state.prefs.alerts.device});
-        toast('Запрос на проверку отправлен');
+        toast('Тест отправлен. Проверьте уведомления на устройстве.');
       } else await notify('OpenNVR', {body:'Проверка уведомлений'});
     } catch (e) {
-      if (e.status === 404 && !signal.aborted) {
+      if (signal.aborted) return;
+      if (e.status === 404) {
         try {
-          await subscribe(false);
+          await subscribe();
           if (!signal.aborted) toast('Подписка обновлена. Повторите проверку.');
-          return;
-        } catch { if (!signal.aborted) { saveAlerts({device:null}); render(); } }
+        } catch {
+          if (!signal.aborted) {
+            saveAlerts({device:null});
+            render();
+            toast('Подписка устарела. Включите доставку в фоне заново.');
+          }
+        }
+        return;
       }
-      toast('Не удалось показать уведомление');
-    }
+      warning.textContent = permissionHint() || (e.status === 429 ? 'Подождите немного и повторите проверку.' :
+        e.status === 503 ? 'Сервер не смог отправить тест. Проверьте доступ сервера к интернету.' :
+        'Не удалось показать уведомление. Проверьте разрешения.');
+    } finally { test.disabled = false; }
   });
+  if (canEnable) prepare();
+
   const choices = opts.map(option => {
     const keys = Object.keys(option);
     return check(Object.values(option).join(' / '), types.has(keys[0]), e => {
@@ -889,12 +1055,15 @@ function alertsView({root, signal}) {
       set({types:[...types]});
     });
   });
-  const settings = el('section', {class:'card stack'},
-    el('h2', {}, 'На этом устройстве'),
-    el('p', {}, cfg.device ? 'Включена фоновая доставка через службу браузера. Настройка сохраняется после выхода из аккаунта.'
-      : 'Оповещения приходят, пока панель открыта и видна.'),
-    enabled && !cfg.device && canPush() && el('small',{},'Для фоновой доставки нужен интернет. Служба браузера получает зашифрованные уведомления без фотографий.'),
-    el('div', {class:'row wrap'}, activate, enabled && !cfg.device && canPush() && background, enabled && test), warning,
+  const status = !enabled ? 'Оповещения выключены.' :
+    cfg.device ? 'Фоновая доставка включена и продолжит работать после выхода из аккаунта.' :
+    'Оповещения приходят, пока панель открыта и видна.';
+  const settings = el('section', {class:'card stack alert-settings'},
+    el('h2', {}, 'На этом устройстве'), el('p', {}, status),
+    !enabled && !hint && canPush() && el('small', {}, 'Сначала разрешите оповещения. Затем нажмите «Включить в фоне», чтобы получать их при закрытой панели.'),
+    canEnable && el('small', {}, 'Для фоновой доставки нужен интернет. Служба браузера получает зашифрованные уведомления без фотографий.'),
+    enabled && !cfg.device && !canPush() && el('small', {}, 'В этом браузере нет поддержки фоновой доставки.'),
+    el('div', {class:'row wrap'}, canEnable && background, enabled && test, activate), warning,
     el('fieldset', {}, el('legend', {}, 'Типы событий'), choices),
     el('fieldset', {}, el('legend', {}, 'Камеры'), ordered().map(c => check(c.name, cams.has(c.id), e => {
       if (e.target.checked) cams.add(c.id);

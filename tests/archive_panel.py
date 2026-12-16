@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Exercise synchronized archive playback with a local recorder and Chrome.
+
+Use the same binary and Playwright environment as tests/panel.py. The only
+camera is a loopback counter. The test pauses recording, copies the resulting
+OpenNVR MP4 into a separate day and lets normal startup index those files.
+"""
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import time
+from uuid import uuid4
+
+from playwright.sync_api import sync_playwright
+
+from isolation import source
+from system import TestServer, wait
+
+
+def seed(context, root):
+    port = source(context, root / "mode")
+    path = root / "data"
+    path.mkdir(mode=0o700)
+    service = TestServer(path)
+    context.callback(service.stop)
+    service.start()
+    call = service.request
+    call("system", {"quota_mb": 100, "reserve_mb": 1})
+    settings = dict(mode="continuous", zones=[], sensitivity=90, pre=5,
+                    post=2, priority=5, days=0, url=f"rtsp://127.0.0.1:{port}/stream")
+    ids = [call("cameras", dict(settings, name=f"Counter {i}", paused=i > 0))["id"]
+           for i in range(4)]
+    wait(lambda: call("cameras")[0]["recording"], 30)
+    time.sleep(2.5)
+    call("cameras", dict(settings, id=ids[0], name="Counter 0", paused=True))
+    service.stop()
+    archive = path / "archive"
+    original, = archive.glob("*.mp4")
+    noon = (datetime.now(timezone.utc)-timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0)
+    base = int(noon.timestamp()*1000)
+    with sqlite3.connect(path / "index.sqlite") as db:
+        duration, = db.execute("SELECT end-start FROM clips").fetchone()
+        assert 3000 < duration < 30000
+        for kind in ("restart", "stalled", "motion"):
+            db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
+                       (ids[0], base+500, base+(1500 if kind == "motion" else 500), kind))
+    # Camera 0 skips the middle clip. Camera 1 covers it. Both have a gap
+    # before the last clip. Camera 2 starts later. Camera 3 is empty.
+    for cam, offsets in zip(ids, ((0, 2, 4), (0, 1, 2, 4), (1,), ())):
+        for offset in offsets:
+            shutil.copyfile(original, archive / f"{cam}_{base+duration*offset}_{uuid4().hex}.mp4")
+    service.start()
+    return service, ids, base, duration, noon.date().isoformat()
+
+
+def exercise(browser, service, ids, base, duration, day):
+    context = browser.new_context(timezone_id="UTC", service_workers="block",
+                                  viewport=dict(width=1360, height=820), has_touch=True)
+    try:
+        assert context.request.post(service.origin+"/api/login", data=service.owner).ok
+        page = context.new_page()
+        errors, snapshots = [], []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("response", lambda r: snapshots.append(r.status) if "/snapshot?at=" in r.url else None)
+        page.set_default_timeout(10000)
+        page.goto(f"{service.origin}/#archive?day={day}&camera={ids[0]}")
+
+        def check(expr):
+            # The panel CSP intentionally disallows eval in wait_for_function.
+            until = time.monotonic()+12
+            while not page.evaluate(expr):
+                assert time.monotonic() < until, expr
+                page.wait_for_timeout(70)
+
+        def layout(width, height):
+            page.set_viewport_size(dict(width=width, height=height))
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert page.evaluate("""[...document.querySelectorAll(
+              '.transport-bar button,.scale-tools button,.archive-bar .square'
+            )].every(b => b.hidden || (b.clientWidth >= 44 && b.clientHeight >= 44))""")
+
+        def action(label):
+            page.get_by_role("button", name=label, exact=True).click()
+
+        def clock():
+            return int(page.locator(".archive-time").get_attribute("data-time"))
+
+        def seek(at):
+            page.locator(".scrub").evaluate("""(s,v) => {
+              s.value=v; s.dispatchEvent(new Event('input'));
+            }""", at-(base-43200000))
+
+        page.wait_for_selector(".archive-time")
+        assert clock() == base+duration*4
+        page.locator(".clips .list-row").last.click()
+        check("document.querySelector('video').currentTime > .1")
+        action("Пауза")
+        action("Защитить")
+        page.wait_for_selector('button:has-text("Снять защиту")')
+        protected = page.locator("a[download]").get_attribute("href")
+        at = clock()
+        action("Все камеры")
+        page.wait_for_selector(".archive-grid.all, .archive-grid.four")
+        assert page.locator(".archive-tile").count() == 4 and clock() == at
+        assert page.locator(".lane-names button").count() == 4
+        legend = page.locator(".archive-chart .legend").inner_text()
+        assert all(text in legend for text in ("Перезапуск", "Движение", "Нет потока"))
+        for size in [(320, 640), (390, 844), (844, 390), (1360, 820)]:
+            layout(*size)
+
+        # The focused camera is missing. Other cameras must show the exact
+        # requested UTC instant even with automatic gap skipping enabled.
+        page.get_by_label("Пропускать паузы").check()
+        seek(base+duration+800)
+        tiles = page.locator(".archive-tile")
+        assert "Нет записи" in tiles.nth(0).inner_text()
+        assert "Нет записи" in tiles.nth(3).inner_text()
+        assert clock() == base+duration+800
+        check("""[...document.querySelectorAll('video')].slice(1,3).every(
+              v => !v.hidden && !v.seeking && Math.abs(v.currentTime-.8) < .15)""")
+        assert page.locator("a[download]").is_hidden()
+        tiles.nth(1).click()
+        assert clock() == base+duration+800
+        assert page.locator("#camera").input_value() == ids[1]
+        assert page.locator("a[download]").get_attribute("href") != protected
+        page.select_option("#camera", ids[0])
+        assert clock() == base+duration+800
+        seek(base+2*duration-500)
+        action("Воспроизвести")
+        check(f"+document.querySelector('.archive-time').dataset.time > {base+2*duration+100}")
+        check("""[...document.querySelectorAll('video')].slice(0,2).every(
+              v => !v.hidden && !v.paused && v.readyState >= 2 && !v.seeking)""")
+        action("Пауза")
+        times = page.locator("video").evaluate_all("vs => vs.slice(0,2).map(v => v.currentTime)")
+        assert abs(times[0]-times[1]) < .35
+        seek(base+3*duration+500)
+        assert clock() == base+4*duration
+        assert "Переход" in page.locator(".transition").inner_text()
+        page.get_by_label("Пропускать паузы").uncheck()
+        seek(base+3*duration+500)
+        assert all("Нет записи" in tiles.nth(i).inner_text() for i in range(4))
+        seek(base+500)
+        check("document.querySelector('video').readyState >= 2")
+        assert page.locator("a[download]").get_attribute("href") == protected
+
+        page.locator(".archive-picker summary").click()
+        page.locator(".archive-checks input").nth(2).uncheck()
+        page.locator(".archive-checks input").nth(3).uncheck()
+        action("Применить")
+        check("document.querySelectorAll('.archive-tile').length === 2")
+        assert clock() == base+500
+        page.select_option('[aria-label="Скорость"]', "5")
+        check("[...document.querySelectorAll('video')].every(v => v.playbackRate===5)")
+        page.select_option('[aria-label="Масштаб шкалы"]', "detail")
+        check("document.querySelector('.scrub').max === '599999'")
+        action("Увеличить масштаб")
+        check("document.querySelector('.scrub').max === '299999'")
+        action("Уменьшить масштаб")
+        check("document.querySelector('.scrub').max === '599999'")
+        page.locator(".track-box").hover()
+        page.mouse.wheel(0, -180)
+        check("+document.querySelector('.scrub').max < 599999")
+        span = int(page.locator(".scrub").get_attribute("max"))
+        box = page.locator(".track-box").bounding_box()
+        x, y = box["x"]+box["width"]/2, box["y"]+20
+        touch = context.new_cdp_session(page)
+        for kind, delta in [("touchStart", 35), ("touchMove", 80), ("touchEnd", 0)]:
+            points = [dict(x=x+i*delta, y=y, id=i+1) for i in (-1, 1)] if delta else []
+            touch.send("Input.dispatchTouchEvent", dict(type=kind, touchPoints=points))
+        check(f"+document.querySelector('.scrub').max < {span}")
+        assert clock() == base+500
+        # Dragging the ruler pans without changing playback time. Dragging
+        # the tracks changes the common position only on release.
+        ruler = page.locator(".archive-ruler")
+        before = page.locator(".scrub").input_value()
+        ruler.hover()
+        mouse = page.mouse
+        point = ruler.bounding_box()
+        mouse.down()
+        mouse.move(point["x"]+point["width"]*.7, point["y"]+14, steps=4)
+        mouse.up()
+        assert clock() == base+500
+        assert page.locator(".scrub").input_value() != before
+        track = page.locator(".track-box")
+        track.hover()
+        mouse.down()
+        mouse.move(x+box["width"]*.3, y, steps=5)
+        mouse.up()
+        assert clock() > base+500
+        page.click(".archive-time")
+        page.fill('dialog input[type="time"]', "12:00:01")
+        action("Перейти")
+        assert clock() == base+1000
+        page.locator(".scrub").focus()
+        page.keyboard.press("ArrowRight")
+        assert clock() == base+2000
+        assert not snapshots
+
+        # A browser without an MP4 decoder must use the real JPEG endpoint.
+        # Fail only the first tile, leaving native playback on the second.
+        page.evaluate("""() => {
+          const proto = HTMLMediaElement.prototype;
+          const src = Object.getOwnPropertyDescriptor(proto, 'src');
+          const invalid = URL.createObjectURL(new Blob(['bad media'], {type:'video/mp4'}));
+          Object.defineProperty(proto,'src',{...src, set(value) {
+            src.set.call(this, this.getAttribute('aria-label')==='Counter 0' ? invalid : value);
+          }});
+        }""")
+        action("Обновить")
+        page.wait_for_selector(".screen canvas:not([hidden])")
+        assert snapshots == [200]
+        check("document.querySelectorAll('video')[1].readyState >= 2")
+        at = clock()
+        page.click('.review button:has-text("+0,5")')
+        page.wait_for_selector(".screen canvas:not([hidden])")
+        assert clock() == at+500
+        assert snapshots == [200, 200]
+        page.click("#tab-events")
+        page.wait_for_selector(".event")
+        assert page.locator(".archive-tile").count() == 0
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as context:
+        args = seed(context, Path(temp))
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.getenv("OPENNVR_BROWSER", "chrome"))
+            try:
+                exercise(browser, *args)
+            finally:
+                browser.close()
+    print("Synchronized playback, gaps, zoom, touch, clip protection and snapshot fallback passed")
+
+
+if __name__ == "__main__":
+    main()
