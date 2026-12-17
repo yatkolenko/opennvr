@@ -19,6 +19,7 @@ use p256::{
     elliptic_curve::sec1::ToEncodedPoint,
 };
 use rand::{RngCore, rngs::OsRng};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -152,6 +153,15 @@ struct Device {
     account: String,
     since: i64,
     settings: Settings,
+}
+
+impl Device {
+    fn accepts(&self, notice: &Notice) -> bool {
+        notice.start >= self.since
+            && self.settings.cameras.contains(&notice.camera)
+            && self.settings.types.contains(&notice.kind)
+            && !self.settings.quiet(notice.start)
+    }
 }
 
 // Re-check current permissions before each send, including after a retry.
@@ -308,7 +318,7 @@ impl Push {
                         Ok(device)
                     })
                     .await?;
-                match inner.send(&device, json!({"kind":"test"}), 30).await {
+                match inner.send(&device, None).await {
                     Delivery::Sent => Ok(json!({})),
                     Delivery::Gone => Err(Code::GONE),
                     Delivery::Retry(status) => Err(status),
@@ -438,21 +448,50 @@ impl Inner {
         Ok(true)
     }
 
-    async fn send(self: &Arc<Self>, device: &Device, body: Value, ttl: u64) -> Delivery {
-        let expected = device.clone();
-        let valid = self
-            .blocking(move |inner| {
-                let registered = inner.devices.lock().unwrap().iter().any(|d| d == &expected);
-                Ok(registered
-                    && account(&inner.store, &expected.owner, &expected.settings.cameras).as_ref()
-                        == Some(&expected.account))
-            })
-            .await;
-        match valid {
-            Ok(true) => {}
-            Ok(false) => return Delivery::Gone,
-            Err(_) => return Delivery::Retry(Code::SERVICE_UNAVAILABLE),
+    // Resolve only the display name after rechecking access. Retries pick up
+    // a camera rename without ever loading its connection details.
+    fn prepare(
+        &self,
+        device: &Device,
+        pending: Option<&Pending>,
+        utc_ms: i64,
+    ) -> Result<Option<(Value, u64)>, Code> {
+        let registered = self.devices.lock().unwrap().contains(device);
+        if !registered
+            || account(&self.store, &device.owner, &device.settings.cameras).as_ref()
+                != Some(&device.account)
+        {
+            return Ok(None);
         }
+        let Some(pending) = pending else {
+            return Ok(Some((json!({"kind":"test"}), 30)));
+        };
+        if !pending.applies(device) {
+            return Ok(None);
+        }
+        let name: Option<String> = self
+            .store
+            .conn()
+            .query_row(
+                "SELECT json_extract(config, '$.name') FROM cameras WHERE id=?",
+                [&pending.latest.camera],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        Ok(name.map(|name| pending.message(utc_ms, &device.settings.zone, &name)))
+    }
+
+    async fn send(self: &Arc<Self>, device: &Device, pending: Option<Pending>) -> Delivery {
+        let expected = device.clone();
+        let prepared = self
+            .blocking(move |inner| inner.prepare(&expected, pending.as_ref(), now()))
+            .await;
+        let (body, ttl) = match prepared {
+            Ok(Some(message)) => message,
+            Ok(None) => return Delivery::Gone,
+            Err(_) => return Delivery::Retry(Code::SERVICE_UNAVAILABLE),
+        };
         let subscription = &device.settings.subscription;
         let Some(url) = endpoint(&subscription.endpoint) else {
             return Delivery::Gone;
@@ -690,20 +729,32 @@ impl Cursor {
     }
 }
 
+#[derive(Clone)]
 struct Pending {
-    first: Notice,
+    since: i64,
+    latest: Notice,
     count: u32,
     due: Instant,
     failures: u32,
 }
 
 impl Pending {
-    fn message(&self, utc_ms: i64) -> (Value, u64) {
-        let age = utc_ms.saturating_sub(self.first.start);
+    fn applies(&self, device: &Device) -> bool {
+        device.since == self.since && device.accepts(&self.latest)
+    }
+
+    fn message(&self, utc_ms: i64, zone: &str, name: &str) -> (Value, u64) {
+        let mut event = json!(self.latest);
+        event["name"] = json!(name);
+        let age = utc_ms.saturating_sub(self.latest.start);
         if self.count > 1 || !(0..30_000).contains(&age) {
-            (json!({"kind":"summary","count":self.count}), 30)
+            (
+                json!({"kind":"summary","count":self.count,"zone":zone,"latest":event}),
+                30,
+            )
         } else {
-            (json!(self.first), ((30_000 - age) as u64 / 1000).max(1))
+            event["zone"] = json!(zone);
+            (event, ((30_000 - age) as u64 / 1000).max(1))
         }
     }
 }
@@ -716,39 +767,35 @@ struct Queue {
 
 impl Queue {
     fn collect(&mut self, devices: &[Device], notices: Vec<Notice>) {
-        self.pending.retain(|id, pending| {
-            devices.iter().any(|d| {
-                d.id == *id
-                    && d.since <= pending.first.start
-                    && d.settings.cameras.contains(&pending.first.camera)
-                    && d.settings.types.contains(&pending.first.kind)
-            })
-        });
+        self.pending
+            .retain(|id, p| devices.iter().any(|d| d.id == *id && p.applies(d)));
         // A camera's recent motion on another device must not suppress the
         // first event after registration or the end of quiet hours.
         self.recent
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         for device in devices {
-            let s = &device.settings;
             let recent = self.recent.entry(device.id.clone()).or_default();
             recent.retain(|_, t| t.elapsed() < Duration::from_secs(30));
             for n in &notices {
-                if n.start < device.since
-                    || !s.cameras.contains(&n.camera)
-                    || !s.types.contains(&n.kind)
-                {
+                if !device.accepts(n) {
                     continue;
                 }
                 let key = (n.camera.clone(), n.kind.clone());
-                if recent.contains_key(&key) || s.quiet(n.start) {
+                if recent.contains_key(&key) {
                     continue;
                 }
                 recent.insert(key, Instant::now());
                 self.pending
                     .entry(device.id.clone())
-                    .and_modify(|p| p.count = p.count.saturating_add(1))
+                    .and_modify(|p| {
+                        p.count = p.count.saturating_add(1);
+                        if n.start >= p.latest.start {
+                            p.latest.clone_from(n);
+                        }
+                    })
                     .or_insert_with(|| Pending {
-                        first: n.clone(),
+                        since: device.since,
+                        latest: n.clone(),
                         count: 1,
                         due: Instant::now(),
                         failures: 0,
@@ -806,13 +853,13 @@ async fn worker(weak: Weak<Inner>, mut cursor: Cursor) {
             .into_iter()
             .take(4)
             .map(|(_, device)| {
-                let (body, ttl) = queue.pending[&device.id].message(now());
+                let pending = queue.pending[&device.id].clone();
                 let inner = inner.clone();
                 async move {
                     let result = if device.settings.quiet(now()) {
                         Delivery::Gone
                     } else {
-                        inner.send(&device, body, ttl).await
+                        inner.send(&device, Some(pending)).await
                     };
                     (device.id, result)
                 }
@@ -1079,26 +1126,116 @@ mod tests {
         };
         queue.collect(&devices, vec![notice; 1000]);
         assert_eq!(queue.pending.len(), 1);
-        assert_eq!(queue.pending[key].message(100).0["kind"], "motion");
+        let latest = json!({"camera":camera,"kind":"motion","start":100,"name":"Counter"});
         assert_eq!(
-            queue.pending[key].message(30100).0,
-            json!({"kind":"summary","count":1})
+            queue.pending[key].message(100, "UTC", "Counter"),
+            (
+                json!({"camera":camera,"kind":"motion","start":100,"name":"Counter","zone":"UTC"}),
+                30
+            )
+        );
+        assert_eq!(
+            queue.pending[key].message(30100, "UTC", "Counter").0,
+            json!({"kind":"summary","count":1,"zone":"UTC","latest":latest})
         );
         queue.complete(key, Delivery::Retry(Code::SERVICE_UNAVAILABLE));
         assert!(queue.pending[key].due > Instant::now());
         queue.collect(
             &devices,
             vec![Notice {
-                camera,
+                camera: camera.clone(),
                 kind: "offline".into(),
                 start: 101,
             }],
         );
         assert_eq!(
-            queue.pending[key].message(102).0,
-            json!({"kind":"summary","count":2})
+            queue.pending[key].message(102, "UTC", "Counter").0,
+            json!({"kind":"summary","count":2,"zone":"UTC","latest":{
+                "camera":camera,"kind":"offline","start":101,"name":"Counter"
+            }})
         );
         queue.complete(key, Delivery::Sent);
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn retry_uses_latest_allowed_event_current_camera_name_and_device_zone() {
+        let (_dir, db) = store();
+        let a = id();
+        let b = id();
+        let cameras = vec![a.clone(), b.clone()];
+        db.conn()
+            .execute(
+                "INSERT INTO users VALUES('reader','synthetic',0,?)",
+                [json!(cameras).to_string()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO cameras(id,config,secret,priority,days) VALUES(?,?,'unused',0,0)",
+                [&a, &json!({"name":"Counter","extra":"private"}).to_string()],
+            )
+            .unwrap();
+        let inner = Inner::load(db.clone()).unwrap();
+        let mut device = Device {
+            id: id(),
+            owner: "reader".into(),
+            account: account(&db, "reader", &cameras).unwrap(),
+            since: 0,
+            settings: Settings {
+                zone: "America/New_York".into(),
+                cameras,
+                ..settings(&a)
+            },
+        };
+        inner.devices.lock().unwrap().push(device.clone());
+        assert_eq!(
+            inner.prepare(&device, None, 200).unwrap(),
+            Some((json!({"kind":"test"}), 30))
+        );
+        let mut queue = Queue::default();
+        let alert = |camera: &str, start| Notice {
+            camera: camera.into(),
+            kind: "motion".into(),
+            start,
+        };
+        let devices = std::slice::from_ref(&device);
+        queue.collect(devices, vec![alert(&a, 200)]);
+        let next = |queue: &Queue| {
+            inner
+                .prepare(&device, queue.pending.get(&device.id), 2200)
+                .unwrap()
+        };
+        assert_eq!(
+            next(&queue),
+            Some((
+                json!({"camera":a,"kind":"motion","start":200,"name":"Counter","zone":"America/New_York"}),
+                28
+            ))
+        );
+        queue.complete(&device.id, Delivery::Retry(Code::SERVICE_UNAVAILABLE));
+        db.conn()
+            .execute(
+                "UPDATE cameras SET config=?",
+                [json!({"name":"Lobby"}).to_string()],
+            )
+            .unwrap();
+        queue.collect(devices, vec![alert(&b, 100), alert(&id(), 300)]);
+        assert_eq!(
+            next(&queue),
+            Some((
+                json!({"kind":"summary","count":2,"zone":"America/New_York","latest":{
+                    "camera":a,"kind":"motion","start":200,"name":"Lobby"
+                }}),
+                30
+            ))
+        );
+        db.conn()
+            .execute("UPDATE users SET cameras='[]'", [])
+            .unwrap();
+        assert_eq!(next(&queue), None);
+        device.since = 1;
+        queue.collect(&[device], vec![]);
         assert!(queue.pending.is_empty());
     }
 
