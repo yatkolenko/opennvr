@@ -21,6 +21,9 @@ On phones, keep the main controls within thumb reach. Provide touch targets of a
 - Let users enter an exact local time, including a choice of occurrence when the clock moves back. Support zoom controls, mouse wheel and pinch gestures. Keep a cursor visible when users resize the timeline.
 - Highlight recordings on the timeline using the actual start and end times of the video. Leave gaps empty. Show an error if the list of recordings fails to load. In “Skip gaps” mode, advance to the next clip and show the time of the jump.
 - Support searches by camera, date and tag. Hide empty tags. Clearly identify events with no available video.
+- In the all-camera event list, show each camera name and filter the combined day before paging. Opening an event focuses the corresponding camera without changing the saved archive grid.
+- Keep the archive available after saving an MP4 on a phone. Require a deliberate tap to open the system share sheet after the download has finished. Provide a close button during preparation and after cancellation.
+- Offer persistent sign-in only on request, with a visible duration and a reminder to use a personal device.
 
 ## Installation and notifications
 

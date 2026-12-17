@@ -34,6 +34,8 @@ For Synology DSM, follow the [SPK build and installation instructions](packaging
 
 ## Accounts and access
 
+Sign-in lasts 12 hours by default and ends when the service restarts. On a personal device, choose **Remember me for 30 days** to stay signed in across browser and recorder restarts. The deadline runs from sign-in. Signing out revokes the current session on the recorder. Use a separate browser profile on shared devices.
+
 Each user can change their password in **System → Profile**. Enter the current password and the new password twice. This signs you out on other devices and revokes push subscriptions. Sign in again and enable background delivery on each device. Camera credentials are separate and belong in the camera connection settings.
 
 Owners manage accounts under **System → Users**. A viewer can see selected cameras or all current cameras. Only **Full access** grants ownership, including control over accounts and future cameras. Confirm ownership changes with your own password.
@@ -44,7 +46,21 @@ To transfer ownership, create or promote a second owner and verify that account 
 
 ## Reviewing video
 
+In **Events**, choose **All cameras** and **Motion** to see a single list ordered by time. Each row identifies the camera. Open an event to play that camera from the event time. The list covers only cameras you can view and indicates when some results could not be loaded.
+
+| Event | What the recorder observed |
+| --- | --- |
+| No connection | The recorder could not open or maintain the camera stream. This can happen while your phone is still connected to the recorder. |
+| Stalled frame | No usable new frame or progress in the stream timestamps for ten seconds. An unchanged view with advancing timestamps is healthy. |
+| Restart | The interval from the latest known activity or recording end to the first usable frame after OpenNVR starts. This can include a software update or a wait for the camera to return. |
+
 In **Archive**, choose a grid layout or open **Cameras** to select a group. Up to nine cameras share a playback clock on each page. The timeline shows a separate row for each camera. Select a tile to list, download or protect that camera's recordings.
+
+Expand live video or archive playback using the full-screen button. The player follows screen rotation. Use the close button to return. Where native full screen is unavailable, the player fills the app viewport.
+
+**Protect** keeps the selected file out of automatic cleanup. A long event can span several files. Protect each file you want to keep. Protected footage counts toward the quota. Keep a separate copy of important video.
+
+On iPhone and iPad, choose **Save MP4**, wait for the file to load, then open the system share sheet. Choose a save destination there. Closing the sheet leaves the archive open. The browser prepares only the selected recording and uses the original codec. On desktop, the download starts directly.
 
 With one camera selected, **Skip gaps** jumps to the next available recording. It keeps footage before and after motion and includes recordings made while analysis was unavailable. The setting is off by default. With multiple cameras selected, time always advances through gaps, even on a page with only one camera. **Return to playhead** brings the current playback time back into view after you pan a zoomed timeline. It does not seek the video.
 
@@ -88,6 +104,8 @@ python3 tests/accounts.py
 python3 tests/account_panel.py
 python3 tests/camera_panel.py
 python3 tests/archive_panel.py
+python3 tests/events_panel.py
+python3 tests/mobile_panel.py
 python3 packaging/test_package.py -v
 ```
 

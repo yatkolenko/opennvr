@@ -27,6 +27,14 @@ The [README](../README.md) lists the commands. The source in `tests/rtsp_fixture
 
 The account tests use temporary data and separate browser sessions. They cover ownership transfer, conflicting edits, password changes, session revocation and concurrent attempts to remove the last owner. The service uses the existing role column. It keeps edit tokens in memory, so a form opened before a restart needs to reload the account list.
 
+The sign-in tests killed the local process after a remembered login and again after sign-out. The remembered session and request verification token survived the first restart. A regular session expired. Replaying the signed-out cookie after the second restart failed. Tests also cover expiration, file corruption, a failed write, changed permissions, password changes and reuse of a deleted username. The session registry uses a separate encrypted file. The SQLite schema and browser storage model are unchanged.
+
+The events test combines ten synthetic cameras. It checks descending time order, camera labels, filtering before pagination, a camera request failing while others succeed, and links to a single recording. A viewer with access to two cameras requested events from those two only.
+
+In Chrome and Playwright WebKit, the phone test prepared a synthetic MP4 from the service, simulated cancelling and reopening the share sheet, and confirmed that neither action navigated away. An incomplete response could not be shared. The desktop download matched the prepared file size and name. The test substitutes the operating system share function. Saving to Photos or Files on a physical iPhone remains a manual check.
+
+The player tests check rotation and restoration with the Fullscreen API disabled or denied. The app keeps the same video element and fills the viewport. The visible area depends on browser controls and the aspect ratio of the source.
+
 The archive test records a synthetic counter, reuses its MP4 files at controlled times and exercises the embedded dashboard in Chrome. It checks decoded playback at 16×, 20× and 30×, including a simulated rate rejection. The single-camera checks exercise jumping to the next file and stopping on the final frame. A ten-camera selection verifies that the last page still uses the shared playback clock when only one tile is visible. The number of simultaneous streams a phone can decode depends on the device, codec and resolution.
 
 Motion tests compare synthetic scenes with a global brightness shift, local movement, stationary regions and both changes at once. The recorder estimates a shift only if at least 70% of the samples move in the same direction by eight or more luminance levels and over half the samples fall within 14 levels of the median change. It counts only pixels that exceed the change threshold before and after compensation. The tests do not establish a false alarm rate for a specific camera.
