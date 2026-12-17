@@ -594,7 +594,7 @@ function cameraEditor(camera, section) {
     };
     if (section) {
       // Keep other settings intact if another administrator just updated them.
-      const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity','local_exposure'];
+      const edited = section === 'quota' ? ['quota_mb'] : ['zones','sensitivity','local_exposure','headlight_filter'];
       for (const key of Object.keys(data)) if (!edited.includes(key)) data[key] = latest[key];
     }
     if (!section) connection.apply(data);

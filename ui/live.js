@@ -415,6 +415,10 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
   const exposure = el('input', {type:'checkbox', checked:!!camera?.local_exposure});
   const lightFilter = el('label', {class:'check'}, exposure, 'Фильтровать резкие перепады освещения');
   const filterHint = el('small', {}, 'При резком изменении яркости почти всего кадра сравнивать освещение по участкам. Движение на фоне вспышки можно пропустить.');
+  const headlights = el('input', {type:'checkbox', checked:!!camera?.headlight_filter, disabled:!zones.length,
+    'aria-describedby':'headlight-hint'});
+  const headlightFilter = el('label', {class:'check'}, headlights, 'Фильтровать свет фар');
+  const headlightHint = el('small', {id:'headlight-hint'}, 'Работает только с выделенными зонами. Если за границей зоны резко меняется свет, фильтр отсеивает общее осветление или затемнение внутри. При вспышке можно пропустить движение.');
   const node = el('details', {}, el('summary', {}, 'Зоны движения'));
   // Like the detector, require at least one sample centre inside the polygon.
   function includesSample(points) {
@@ -427,11 +431,11 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     if (draft.length) throw new Error('Завершите или отмените новую зону.');
     const invalid = zones.findIndex(z => !includesSample(z));
     if (invalid >= 0) throw new Error('Зона ' + (invalid+1) + ' слишком узкая. Раздвиньте вершины.');
-    return {zones, sensitivity:+sensitivity.value, local_exposure:exposure.checked};
+    return {zones, sensitivity:+sensitivity.value, local_exposure:exposure.checked, headlight_filter:headlights.checked};
   }
   if (!camera) {
     sensitivity.oninput = () => { value.textContent = sensitivity.value; };
-    node.append(field(title,sensitivity), lightFilter, filterHint,
+    node.append(field(title,sensitivity), lightFilter, filterHint, headlightFilter, headlightHint,
       el('p',{},'Сохраните камеру. Когда появится изображение, откройте «Зоны движения» у этой камеры.'));
     return {node, read};
   }
@@ -540,6 +544,7 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     picker.value = zone;
     picker.disabled = !!draft.length;
     picker.hidden = !zones.length;
+    headlights.disabled = !zones.length;
     add.disabled = zones.length >= 16;
     add.hidden = remove.hidden = precise.hidden = !active();
     finish.hidden = cancel.hidden = !!active();
@@ -691,6 +696,17 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     }
     return 0;
   }
+  function broadChangeOutside(inside, before, after) {
+    const tiles = new Uint16Array(12);
+    let changes = 0, widespread = 0;
+    for (let i=0; i<after.length; i++) {
+      if (inside[i] || Math.abs(after[i]-before[i]) <= 16) continue;
+      changes++;
+      const tile = Math.floor(i/(160*40))*4 + Math.floor((i%160)/40);
+      if (++tiles[tile] === 80) widespread++;
+    }
+    return changes*100 >= 6*after.length && widespread >= 3;
+  }
   function compare() {
     surface.drawImage(bitmap,0,0,160,120);
     const pixels = surface.getImageData(0,0,160,120).data;
@@ -699,19 +715,34 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     let best = 0;
     if (previous) {
       const shift = exposureShift(previous, gray);
+      // Mark the union while counting each zone independently. Changes
+      // outside all zones can veto a flash but never trigger motion.
+      const inside = headlights.checked && zones.length ? new Uint8Array(gray.length) : null;
+      let moved = false, possibleFlash = false;
       for (const area of (zones.length ? zones : [null])) {
-        let total = 0, changes = 0;
+        let total = 0, brighter = 0, darker = 0;
         for (let i=0; i<gray.length; i++) {
           if (area && !covered((i%160+0.5)/160, (Math.floor(i/160)+0.5)/120, area)) continue;
+          if (inside) inside[i] = 1;
           total++;
           const predicted = Math.min(255,Math.max(0,previous[i]+shift));
-          if (Math.abs(gray[i]-previous[i]) > 24 && Math.abs(gray[i]-predicted) > 24) changes++;
+          if (Math.abs(gray[i]-previous[i]) <= 24 || Math.abs(gray[i]-predicted) <= 24) continue;
+          if (gray[i] > previous[i]) brighter++;
+          else darker++;
         }
-        if (total) best = Math.max(best, changes*100/total);
+        if (!total) continue;
+        const changes = brighter + darker;
+        best = Math.max(best, changes*100/total);
+        const required = Math.ceil(total*(101-Number(sensitivity.value))/1000);
+        if (changes < required) continue;
+        const minority = Math.min(brighter,darker);
+        if (inside && minority*5 <= changes && minority*3 < required) possibleFlash = true;
+        else moved = true;
       }
-      const moved = best >= (101 - Number(sensitivity.value)) / 10;
+      const suppressed = possibleFlash && broadChangeOutside(inside, previous, gray);
+      if (possibleFlash && !suppressed) moved = true;
       preview.textContent = (moved ? 'Есть движение' : 'Нет движения') + ' · изменилось примерно ' + best.toFixed(1) + '% кадра в зоне'
-        + (shift ? ' · учтён перепад яркости' : '');
+        + (shift ? ' · учтён перепад яркости' : '') + (suppressed ? ' · учтён свет фар' : '');
     }
     previous = gray;
   }
@@ -745,7 +776,7 @@ export function zoneEditor({camera, signal, request, el, btn, field, stamp, sele
     hint, canvas,
     el('div', {class:'row wrap between'}, counter, message), error,
     el('div', {class:'row wrap'}, finish, undo, cancel, remove), precise,
-    field(title,sensitivity), lightFilter, filterHint,
+    field(title,sensitivity), lightFilter, filterHint, headlightFilter, headlightHint,
     el('div', {class:'row wrap'}, btn('Обновить кадр', load, 'refresh'), test),
     preview, el('small',{},'Проверка по снимкам приблизительная. Она не включает запись.')));
   node.ontoggle = () => { if (node.open) load(); else clearTimeout(timer); };

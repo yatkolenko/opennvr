@@ -4,6 +4,7 @@
 Use the same debug build and Playwright setup as tests/panel.py. The synthetic
 camera stays paused and uses reserved .invalid hostnames throughout the test.
 """
+from itertools import cycle
 import os
 from pathlib import Path
 import secrets
@@ -32,13 +33,15 @@ def exercise(page, root, port):
     main, secondary = "main.invalid:18554", "analysis.invalid:18555"
     name = "Synthetic"
     username, password, path, query = [secrets.token_urlsafe(20) for _ in range(4)]
-    config = dict(name=name, paused=True, mode="motion", zones=[], sensitivity=50,
+    zones = [[[0.1, 0.1], [0.8, 0.1], [0.1, 0.8]]]
+    config = dict(name=name, paused=True, mode="motion", zones=zones, sensitivity=50,
                   pre=5, post=90, priority=5, days=0, username=username, password=password,
                   url=f"rtsp://{main}/{path}?key={query}",
                   sub_url=f"rtsp://{secondary}/low/{path}?token={query}")
     assert page.request.post(cameras, headers={"X-CSRF": csrf}, data=config).ok
     camera, = page.request.get(cameras).json()
     assert camera["local_exposure"] is False
+    assert camera["headlight_filter"] is False
     connection = cameras + "/" + camera["id"] + "/connection"
     page.reload()
     dialog = page.locator("dialog.camera-dialog")
@@ -112,18 +115,63 @@ def exercise(page, root, port):
     open_camera()
     dialog.get_by_text("Зоны движения", exact=True).click()
     filter_light = dialog.get_by_role("checkbox", name="Фильтровать резкие перепады освещения")
-    assert not filter_light.is_checked()
+    headlights = page.get_by_role("checkbox", name="Фильтровать свет фар", exact=True)
+    assert not filter_light.is_checked() and not headlights.is_checked()
     filter_light.check()
+    headlights.check()
     save()
-    # Older clients omit the optional field when changing unrelated settings.
+    # Older clients omit the optional fields when changing unrelated settings.
     assert page.request.post(cameras, headers={"X-CSRF": csrf}, data=dict(config, id=camera["id"])).ok
-    assert page.request.get(cameras).json()[0]["local_exposure"] is True
+    saved, = page.request.get(cameras).json()
+    assert saved["local_exposure"] and saved["headlight_filter"]
     open_camera()
     dialog.get_by_text("Зоны движения", exact=True).click()
-    assert filter_light.is_checked()
+    assert filter_light.is_checked() and headlights.is_checked()
     filter_light.uncheck()
     save()
-    assert page.request.get(cameras).json()[0]["local_exposure"] is False
+    saved, = page.request.get(cameras).json()
+    assert not saved["local_exposure"] and saved["headlight_filter"]
+
+    # The quota shortcut must preserve the zone settings. The zone shortcut
+    # must allow the filter to be disabled without losing the polygon.
+    page.get_by_role("button", name="Квота", exact=True).click()
+    page.locator("dialog input[name=quota_mb]").fill("25")
+    page.locator("dialog button[type=submit]").click()
+    page.wait_for_selector("dialog", state="detached")
+
+    # Alternate a bright band across the top third of the picture. It
+    # crosses the polygon and several tiles outside it in one direction.
+    frames = page.evaluate("""() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 120;
+        const g = canvas.getContext('2d');
+        g.fillRect(0,0,160,120);
+        return ['black','white'].map(color => {
+            g.fillStyle = color;
+            g.fillRect(0,0,160,40);
+            return Array.from(atob(canvas.toDataURL().split(',')[1]), c => c.charCodeAt(0));
+        });
+    }""")
+    snapshots = cycle(bytes(frame) for frame in frames)
+    route = "**/api/cameras/*/snapshot"
+    page.route(route, lambda r: r.fulfill(body=next(snapshots), content_type="image/png"))
+    page.get_by_role("button", name="Зоны движения", exact=True).click()
+    assert headlights.is_checked()
+    page.get_by_role("button", name="Удалить зону", exact=True).click()
+    assert headlights.is_disabled()
+    page.get_by_role("button", name="Отменить шаг", exact=True).click()
+    assert headlights.is_enabled() and headlights.is_checked()
+    page.get_by_role("button", name="Проверить движение", exact=True).click()
+    page.locator("dialog small", has_text="Нет движения").filter(has_text="учтён свет фар").wait_for()
+    headlights.uncheck()
+    page.locator("dialog small", has_text="Есть движение").wait_for()
+    page.get_by_role("button", name="Остановить", exact=True).click()
+    page.unroute(route)
+    page.locator("dialog button[type=submit]").click()
+    page.wait_for_selector("dialog", state="detached")
+    saved, = page.request.get(cameras).json()
+    assert not saved["headlight_filter"] and saved["zones"] == zones and saved["quota_mb"] == 25
     open_camera()
     name = "Renamed"
     dialog.get_by_label("Название", exact=True).fill(name)
