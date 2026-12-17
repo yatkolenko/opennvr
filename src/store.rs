@@ -65,6 +65,8 @@ pub struct Camera {
     pub sensitivity: u8,
     #[serde(default)]
     pub local_exposure: bool,
+    #[serde(default)]
+    pub headlight_filter: bool,
     pub pre: u32,
     pub post: u32,
     pub priority: u8,
@@ -484,6 +486,7 @@ mod tests {
             zones: vec![],
             sensitivity: 80,
             local_exposure: false,
+            headlight_filter: false,
             pre: 5,
             post: 5,
             priority: 5,

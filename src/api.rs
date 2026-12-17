@@ -752,6 +752,7 @@ struct Edit {
     zones: Vec<Vec<[f64; 2]>>,
     sensitivity: u8,
     local_exposure: Option<bool>,
+    headlight_filter: Option<bool>,
     pre: u32,
     post: u32,
     priority: u8,
@@ -907,6 +908,9 @@ async fn apply_camera(a: App, h: HeaderMap, data: Edit) -> Api {
             local_exposure: data
                 .local_exposure
                 .unwrap_or_else(|| current.is_some_and(|c| c.local_exposure)),
+            headlight_filter: data
+                .headlight_filter
+                .unwrap_or_else(|| current.is_some_and(|c| c.headlight_filter)),
             pre: data.pre,
             post: data.post,
             days: data.days,
@@ -1467,6 +1471,39 @@ mod tests {
         app.sessions.lock().unwrap().clear();
         drop(edit);
         assert_eq!(request.await.unwrap_err(), Code::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn camera_edits_preserve_omitted_light_filters_independently() {
+        let (_dir, app, headers) = authorized();
+        let mut fields = json!({
+            "name":"Synthetic", "mode":"motion", "paused":true,
+            "url":"rtsp://camera.invalid/stream", "zones":[],
+            "sensitivity":50, "pre":1, "post":1, "priority":1, "days":0
+        });
+        for (change, headlights, exposure) in [
+            (None, false, false),
+            (Some(("headlight_filter", true)), true, false),
+            (Some(("local_exposure", true)), true, true),
+            (Some(("headlight_filter", false)), false, true),
+        ] {
+            let mut edit = fields.clone();
+            if let Some((field, value)) = change {
+                edit[field] = json!(value);
+            }
+            let body = Json(serde_json::from_value(edit).unwrap());
+            let saved = update_camera(State(app.clone()), headers.clone(), body)
+                .await
+                .unwrap();
+            fields["id"] = saved.0["id"].clone();
+            let stored = app.svc.store.cameras().unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].headlight_filter, headlights);
+            assert_eq!(stored[0].local_exposure, exposure);
+            let listed = cameras(State(app.clone()), headers.clone()).await.unwrap();
+            assert_eq!(listed.0[0]["headlight_filter"], headlights);
+            assert_eq!(listed.0[0]["local_exposure"], exposure);
+        }
     }
 
     #[tokio::test]

@@ -207,6 +207,7 @@ impl Service {
                 return;
             };
             detector.set_local_exposure(config.local_exposure);
+            detector.set_headlight_filter(config.headlight_filter);
             while let Some(event) = frames.blocking_recv() {
                 match event {
                     Event::Offline(reason) => {
@@ -858,6 +859,7 @@ mod tests {
             zones: vec![],
             sensitivity: 75,
             local_exposure: false,
+            headlight_filter: false,
             pre: 5,
             post: 5,
             priority: 5,

@@ -116,19 +116,49 @@ impl Zone {
         Some(Self { indices, required })
     }
 
-    fn changed(&self, before: &[u8], after: &[u8], shift: i16) -> bool {
-        self.indices
-            .iter()
-            .map(|&i| usize::from(i))
-            .filter(|&i| {
-                // Compensation may remove a false change but must never add
-                // one in an unchanged or saturated part of the image.
-                let expected = (i16::from(before[i]) + shift).clamp(0, 255) as u8;
-                before[i].abs_diff(after[i]) > 24 && expected.abs_diff(after[i]) > 24
-            })
-            .nth(self.required - 1)
-            .is_some()
+    fn changed(&self, before: &[u8], after: &[u8], shift: i16, glare: bool) -> bool {
+        let (mut brighter, mut darker) = (0, 0);
+        for &index in &self.indices {
+            let i = usize::from(index);
+            // Compensation may remove a false change but must never add
+            // one in an unchanged or saturated part of the image.
+            let expected = (i16::from(before[i]) + shift).clamp(0, 255) as u8;
+            if before[i].abs_diff(after[i]) <= 24 || expected.abs_diff(after[i]) <= 24 {
+                continue;
+            }
+            if after[i] > before[i] {
+                brighter += 1;
+            } else {
+                darker += 1;
+            }
+            if !glare && brighter + darker >= self.required {
+                return true;
+            }
+        }
+        let changes = brighter + darker;
+        // A passing beam often changes most affected pixels in one direction.
+        // Keep mixed changes, including a moving silhouette that uncovers
+        // background even when a much larger flash dominates the zone.
+        let minority = brighter.min(darker);
+        changes >= self.required && (minority * 5 > changes || minority * 3 >= self.required)
     }
+}
+
+// Evidence outside the union of the polygons can only suppress a trigger.
+// Require a change across at least 6% of the entire view, spread across
+// three or more tiles. A small crossing at the edge should not suffice.
+fn widespread_light(outside: &[u16], before: &[u8], after: &[u8]) -> bool {
+    const TILE: usize = 40;
+    let mut tiles = [0usize; (COLS / TILE) * (ROWS / TILE)];
+    let mut count = 0;
+    for &index in outside {
+        let i = usize::from(index);
+        if before[i].abs_diff(after[i]) > 16 {
+            tiles[(i / COLS / TILE) * (COLS / TILE) + i % COLS / TILE] += 1;
+            count += 1;
+        }
+    }
+    count * 100 >= 6 * ROWS * COLS && tiles.iter().filter(|&&n| n >= TILE * TILE / 20).count() >= 3
 }
 
 // Odd-even rule, including concave zones. A horizontal edge never crosses
@@ -153,6 +183,7 @@ pub struct Detector {
     last_frame: Option<i64>,
     last_sample: Option<i64>,
     local_exposure: bool,
+    outside: Box<[u16]>,
     zones: Vec<Zone>,
     previous: Vec<u8>,
     current: Vec<u8>,
@@ -180,6 +211,7 @@ impl Detector {
             last_frame: None,
             last_sample: None,
             local_exposure: false,
+            outside: Box::default(),
             zones,
             previous: vec![0; COLS * ROWS],
             current: vec![0; COLS * ROWS],
@@ -189,6 +221,23 @@ impl Detector {
 
     pub(crate) fn set_local_exposure(&mut self, enabled: bool) {
         self.local_exposure = enabled;
+    }
+
+    pub(crate) fn set_headlight_filter(&mut self, enabled: bool) {
+        if !enabled {
+            self.outside = Box::default();
+            return;
+        }
+        let mut covered = vec![false; COLS * ROWS];
+        for zone in &self.zones {
+            for &i in &zone.indices {
+                covered[usize::from(i)] = true;
+            }
+        }
+        self.outside = (0..covered.len())
+            .filter(|&i| !covered[i])
+            .map(|i| i as u16)
+            .collect();
     }
 
     /// Discard reference pictures after a transport or queue gap. The next
@@ -308,9 +357,10 @@ impl Detector {
             if self.local_exposure {
                 suppress_local_exposure(&mut self.previous, &self.current);
             }
+            let glare = widespread_light(&self.outside, &self.previous, &self.current);
             self.zones
                 .iter()
-                .any(|zone| zone.changed(&self.previous, &self.current, shift))
+                .any(|zone| zone.changed(&self.previous, &self.current, shift, glare))
         });
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(pts);
@@ -424,14 +474,18 @@ mod tests {
         let before = vec![40; COLS * ROWS];
         let mut after = before.clone();
         after[80..160].fill(200);
-        assert!(!zone.changed(&before, &after, 0));
+        assert!(!zone.changed(&before, &after, 0, false));
         after[..80].fill(64);
-        assert!(!zone.changed(&before, &after, 0));
+        assert!(!zone.changed(&before, &after, 0, false));
         after[..9].fill(65);
-        assert!(!zone.changed(&before, &after, 0));
+        assert!(!zone.changed(&before, &after, 0, false));
         after[9] = 15;
-        assert!(zone.changed(&before, &after, 0));
-        assert!(!Zone::new(&half, 50).unwrap().changed(&before, &after, 0));
+        assert!(zone.changed(&before, &after, 0, false));
+        assert!(
+            !Zone::new(&half, 50)
+                .unwrap()
+                .changed(&before, &after, 0, false)
+        );
     }
 
     #[test]
@@ -442,22 +496,22 @@ mod tests {
             let mut after = vec![next; ROWS * COLS];
             let shifted = exposure_shift(&before, &after);
             assert_eq!(shifted, offset);
-            assert!(!zone.changed(&before, &after, shifted));
+            assert!(!zone.changed(&before, &after, shifted, false));
             for &i in &zone.indices {
                 after[i as usize] = 108;
             }
-            assert!(!zone.changed(&before, &after, exposure_shift(&before, &after)));
+            assert!(!zone.changed(&before, &after, exposure_shift(&before, &after), false));
             for &i in &zone.indices[..400] {
                 after[i as usize] = 220;
             }
-            assert!(zone.changed(&before, &after, exposure_shift(&before, &after)));
+            assert!(zone.changed(&before, &after, exposure_shift(&before, &after), false));
         }
         let mut local = before.clone();
         for &i in &zone.indices {
             local[i as usize] = 40;
         }
         assert_eq!(exposure_shift(&before, &local), 0);
-        assert!(zone.changed(&before, &local, 0));
+        assert!(zone.changed(&before, &local, 0, false));
         let scene: Vec<u8> = (0..ROWS * COLS).map(|i| (119 + i % 100) as u8).collect();
         assert_eq!(exposure_shift(&before, &scene), 0);
         assert_eq!(exposure_shift(&[0; 10], &[255; 10]), 255);
@@ -496,6 +550,70 @@ mod tests {
             row[..20].fill(152);
         }
         assert!(compare(&mut detector, &local));
+    }
+
+    #[test]
+    fn headlights_require_widespread_changes_outside_all_zones() {
+        let zone = vec![[0., 0.], [0.25, 0.], [0.25, 1.], [0., 1.]];
+        let mut detector = Detector::new(std::slice::from_ref(&zone), 50).unwrap();
+        let dim = vec![80; COLS * ROWS];
+        let mut beam = dim.clone();
+        let mut local = dim.clone();
+        let mut outside = dim.clone();
+        for row in 0..ROWS {
+            let start = row * COLS;
+            beam[start + 40..start + 56].fill(122);
+            outside[start + 40..start + 56].fill(122);
+            if row < 20 {
+                beam[start..start + 20].fill(135);
+                local[start..start + 20].fill(135);
+            }
+        }
+        let compare = |d: &mut Detector, a: &[u8], b: &[u8]| {
+            d.reset();
+            d.current.copy_from_slice(a);
+            assert!(!d.compare(Bytes::new(), 0).1);
+            d.current.copy_from_slice(b);
+            let result = d.compare(Bytes::new(), HALF_SECOND).1;
+            assert_eq!(d.previous, b);
+            result
+        };
+        assert!(compare(&mut detector, &dim, &beam));
+        detector.set_headlight_filter(true);
+        assert!(!compare(&mut detector, &dim, &beam));
+        assert!(!compare(&mut detector, &beam, &dim));
+        assert!(!compare(&mut detector, &dim, &outside));
+        assert!(compare(&mut detector, &dim, &local));
+        let mut mixed = beam.clone();
+        // A dark silhouette crosses a much wider patch of light.
+        for row in mixed.chunks_mut(COLS).take(30) {
+            row[..30].fill(135);
+            row[..4].fill(30);
+        }
+        assert!(compare(&mut detector, &dim, &mixed));
+        // A localized change extending past the polygon boundary is not
+        // sufficient to establish glare, even with many changed pixels.
+        for row in local.chunks_mut(COLS).take(40) {
+            row[40..80].fill(122);
+        }
+        assert!(compare(&mut detector, &dim, &local));
+        detector.set_headlight_filter(false);
+        assert!(compare(&mut detector, &dim, &beam));
+
+        let other = vec![[0.25, 0.], [0.5, 0.], [0.5, 1.], [0.25, 1.]];
+        let mut adjacent = Detector::new(&[zone, other], 50).unwrap();
+        adjacent.set_headlight_filter(true);
+        assert!(
+            adjacent
+                .outside
+                .iter()
+                .all(|i| usize::from(*i) % COLS >= 80)
+        );
+        assert!(compare(&mut adjacent, &dim, &beam));
+        let mut full = Detector::new(&[], 50).unwrap();
+        full.set_headlight_filter(true);
+        assert!(full.outside.is_empty());
+        assert!(compare(&mut full, &dim, &beam));
     }
 
     #[test]
