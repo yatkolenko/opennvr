@@ -52,6 +52,7 @@ const byId = id => document.getElementById(id);
 const app = byId('app');
 const state = {
   user:null, csrf:null, cameras:[], camera:null, day:null, section:'live',
+  eventsCamera:'all', eventType:'all',
   offline:false, prefs:{}, at:null,
 };
 const sections = {live:'Онлайн', archive:'Архив', events:'События', alerts:'Уведомления', system:'Система'};
@@ -235,7 +236,8 @@ function clearSession() {
   document.querySelectorAll('dialog').forEach(x => x.close());
   app.replaceChildren();
   byId('toast').hidden = true;
-  Object.assign(state, {user:null, csrf:null, cameras:[], camera:null, prefs:{}, offline:false, day:null, at:null});
+  Object.assign(state, {user:null, csrf:null, cameras:[], camera:null, prefs:{}, offline:false, day:null, at:null,
+    eventsCamera:'all', eventType:'all'});
   view = null;
 }
 function login(setup, message) {
@@ -274,13 +276,21 @@ async function logout() {
 }
 
 function navigate(section, camera = state.camera, at = null) {
+  if (section === 'events') {
+    if (at != null) {
+      state.eventsCamera = camera;
+      state.eventType = 'all';
+    }
+    if (!state.cameras.some(c => c.id === state.eventsCamera)) state.eventsCamera = 'all';
+  }
   state.section = section;
   state.camera = camera;
   state.at = at;
   if (at != null) state.day = day(at);
   if (camera !== state.prefs.current) preference('current', camera);
   const hash = new URLSearchParams({day:state.day});
-  if (camera) hash.set('camera', camera);
+  if (section === 'events') hash.set('camera', state.eventsCamera);
+  else if (camera) hash.set('camera', camera);
   if (at != null) hash.set('at', at);
   history.replaceState(null, '', '#' + section + '?' + hash);
   render();
@@ -296,7 +306,10 @@ function setArchiveCamera(id) {
 }
 function chooseCamera(event) {
   const id = event.target.value;
-  if (state.section === 'archive' && view?.selectCamera) view.selectCamera(id);
+  if (state.section === 'events') {
+    state.eventsCamera = id;
+    navigate('events', id === 'all' ? state.camera : id);
+  } else if (state.section === 'archive' && view?.selectCamera) view.selectCamera(id);
   else navigate(state.section, id);
 }
 function followLink() {
@@ -304,7 +317,9 @@ function followLink() {
   const query = new URLSearchParams(params);
   const date = query.get('day'), at = Number(query.get('at'));
   state.day = /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) ? date : day();
-  const camera = state.cameras.find(c => c.id === query.get('camera'))?.id || state.camera;
+  const linked = state.cameras.find(c => c.id === query.get('camera'))?.id;
+  if (section === 'events') state.eventsCamera = linked || 'all';
+  const camera = linked || state.camera;
   navigate(Object.hasOwn(sections, section) ? section : 'live', camera, at > 0 && at < 1e14 ? at : null);
 }
 function updateCameraSelect() {
@@ -312,8 +327,9 @@ function updateCameraSelect() {
   if (!select) return;
   select.replaceChildren(...ordered().map(c => el('option', {value:c.id}, c.name)));
   if (!state.cameras.length) select.append(el('option', {value:''}, 'Нет камер'));
+  else if (state.section === 'events') select.prepend(el('option', {value:'all'}, 'Все камеры'));
   select.disabled = !state.cameras.length;
-  select.value = state.camera || '';
+  select.value = state.section === 'events' && state.cameras.length ? state.eventsCamera : state.camera || '';
 }
 function setDay(value) {
   if (!value || value < '1970-01-02' || value > '9999-12-30') { byId('date').value = state.day; return; }
@@ -338,7 +354,6 @@ function shell() {
       el('div', {class:'warning row', id:'network', role:'alert', hidden:true},
         icon('gap'), 'Нет связи с сервером', btn('Повторить', refresh)),
       el('div', {id:'view'}))));
-  updateCameraSelect();
 }
 function render() {
   if (!state.user || !byId('view')) return;
@@ -353,7 +368,7 @@ function render() {
     else tab.removeAttribute('aria-current');
   }
   byId('page-title').textContent = sections[section];
-  byId('camera').value = state.camera || '';
+  updateCameraSelect();
   byId('date').value = state.day;
   const ctx = {
     root, signal:screen.signal, state, el, btn, action, field, check, select, empty, icon,
@@ -1336,7 +1351,6 @@ function refresh() {
       if (!byId('view')) { shell(); followLink(); }
       else if (changed) {
         syncAlerts();
-        updateCameraSelect();
         navigate(state.section, state.camera, state.at);
       } else if (wasOffline && state.section !== 'system') render();
       view?.update?.();

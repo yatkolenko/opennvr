@@ -615,3 +615,11 @@ dialog > .row { margin-bottom: 16px }
   .archive-player .transport-bar:has(.archive-skip) { justify-content: center; border-top: 0 }
   .archive-skip { padding-inline: 8px; font-size: 14px }
 }
+
+/* Event history */
+.event > div:first-child { flex: 1 1 135px; min-width: 0 }
+.event-camera { color: var(--teal); font-weight: 550 }
+.event-help { border-bottom: 1px solid var(--edge) }
+.event-help summary { color: var(--muted); font-size: 14px }
+.event-help[open] > .stack { gap: 8px; padding-bottom: 14px; font-size: 14px }
+.event-help b { color: var(--ink) }

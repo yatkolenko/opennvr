@@ -826,7 +826,8 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
 export function archiveView(ctx) {
   const {root,el,state,action,btn,signal,request,ordered} = ctx;
   const cameras = ordered(), bounds = ctx.interval(), pageSize = 9;
-  const stored = state.prefs.archiveCameras;
+  // An event opens its own camera without changing the saved archive grid.
+  const stored = state.at == null && state.prefs.archiveCameras;
   let selected = Array.isArray(stored) && stored.includes(state.camera) ?
     cameras.filter(c => stored.includes(c.id)) : [ctx.current()];
   let current, libraryView, worker, visible = [], position;
@@ -932,32 +933,54 @@ export function archiveView(ctx) {
 }
 
 export function activityView(ctx) {
-  const {root, interval, state, el, signal, request, empty, btn, eventNames, select, navigate} = ctx;
-  const params = query(state.camera,interval());
+  const {root, state, el, signal, request, btn, eventNames, select, navigate} = ctx;
+  const all = state.eventsCamera === 'all', bounds = ctx.interval();
+  const cameras = ctx.ordered().filter(c => all || c.id === state.eventsCamera);
+  const names = new Map(cameras.map(c => [c.id,c.name]));
+  const events = [], missing = [];
   root.append(el('p',{},'Загрузка событий…'));
-  async function load() {
-    try {
-      const data = await request('events' + params,{signal});
-      if (signal.aborted) return;
-      const events = data.sort((a,b) => b.start - a.start);
-      if (!events.length) {
-        root.replaceChildren(empty('За этот день нет событий', null, btn('Обновить',ctx.render,'refresh'), 'events'));
-        return;
-      }
-      const types = Object.fromEntries([...new Set(events.map(e => e.kind))].map(kind => [kind,eventNames[kind] || 'Событие']));
-      const filter = select('Тип события', {all:'Все события',...types}, 'all', show);
-      const results = list(ctx);
-      function show() {
-        const chosen = events.filter(e => filter.value === 'all' || e.kind === filter.value);
-        if (state.at) chosen.sort((a,b) => (b.start === state.at) - (a.start === state.at));
-        results.display(chosen, e => el('div', {class:'config-row event ' + (state.at === e.start ? 'highlight' : '')},
-          el('div', {},el('strong',{},eventNames[e.kind] || 'Событие'), el('small',{},rangeLabel(ctx,e))),
-          e.video ? btn('Открыть', () => navigate('archive', e.camera, e.start), 'archive') : el('small', {}, 'Нет записи')));
-      }
-      root.replaceChildren(el('section', {class:'card stack'},
-        el('div', {class:'row wrap between'}, filter, btn('Обновить',ctx.render,'refresh')), results.node));
-      show();
-    } catch { retry(ctx,'Не удалось загрузить события'); }
+  // Fetch only authorized camera IDs. Bound concurrency as in the archive,
+  // but combine the entire day before paginating, including off-screen cameras.
+  let cursor = 0;
+  async function read() {
+    while (!signal.aborted && cursor < cameras.length) {
+      const camera = cameras[cursor++];
+      try {
+        const rows = await request('events'+query(camera.id,bounds),{signal});
+        for (const e of rows) if (e.camera === camera.id) events.push(e);
+      } catch { missing.push(camera.name); }
+    }
   }
-  load();
+  Promise.all(Array.from({length:Math.min(3,cameras.length)},read)).then(() => {
+    if (signal.aborted) return;
+    if (missing.length === cameras.length) return retry(ctx,'Не удалось загрузить события');
+    const target = e => state.camera === e.camera && state.at === e.start;
+    events.sort((a,b) => target(b)-target(a) || b.start-a.start || b.id-a.id);
+    const kinds = new Set(events.map(e => e.kind));
+    // Keep an explicit filter when changing day or camera, even with no matches.
+    if (state.eventType !== 'all') kinds.add(state.eventType);
+    const types = Object.fromEntries([...kinds].map(kind => [kind,eventNames[kind] || 'Событие']));
+    const filter = select('Тип события', {all:'Все события',...types}, state.eventType, show);
+    const results = list(ctx);
+    function show() {
+      state.eventType = filter.value;
+      const chosen = events.filter(e => filter.value === 'all' || e.kind === filter.value);
+      results.display(chosen, e => el('div', {class:'config-row event' + (target(e) ? ' highlight' : '')},
+        el('div', {},el('strong',{},eventNames[e.kind] || 'Событие'),
+          all && el('small',{class:'event-camera'},names.get(e.camera)), el('small',{},rangeLabel(ctx,e))),
+        e.video ? btn('Открыть', () => navigate('archive', e.camera, e.start), 'archive') : el('small', {}, 'Нет записи')),
+      missing.length ? 'Среди загруженных событий совпадений нет' :
+        filter.value === 'all' ? 'За этот день нет событий' : 'За этот день нет событий выбранного типа');
+    }
+    const help = el('details',{class:'event-help'},el('summary',{},'Что означают события'),
+      el('div',{class:'stack'},
+        el('p',{},el('b',{},'Нет связи. '),'Регистратор потерял видеопоток или не смог подключиться к камере.'),
+        el('p',{},el('b',{},'Кадр застыл. '),'За 10 секунд регистратор не получил пригодных новых кадров или время кадров перестало меняться. Неподвижная сцена сама по себе не вызывает это событие.'),
+        el('p',{},el('b',{},'Перезапуск. '),'От последнего сигнала активности или конца записи до первого кадра после запуска OpenNVR. Включает ожидание камеры, в том числе после обновления.')));
+    root.replaceChildren(el('section', {class:'card stack'},
+      el('div', {class:'row wrap between'}, filter, btn('Обновить',ctx.render,'refresh')),
+      help, missing.length > 0 && el('p',{class:'warning',role:'alert'},
+        'Не удалось загрузить события с камер — '+missing.join(', ')+'. Нажмите «Обновить», чтобы повторить.'),results.node));
+    show();
+  });
 }
