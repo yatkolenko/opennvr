@@ -20,6 +20,7 @@ def push_controls(page):
     # Reject subscriptions outside the tap handler, including after an await.
     page.add_init_script("""
         window.standalone = false;
+        Object.defineProperty(navigator, 'userAgent', {value: 'Mozilla/5.0 (iPhone)'});
         Object.defineProperty(navigator, 'standalone', {get: () => window.standalone});
         let permission = 'default';
         window.Notification = {

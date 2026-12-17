@@ -373,7 +373,7 @@ function render() {
   const ctx = {
     root, signal:screen.signal, state, el, btn, action, field, check, select, empty, icon,
     request, post, toast, preference, current, ordered, navigate, render, interval, setArchiveCamera,
-    time, stamp, day, status, modes, eventNames, cameraEditor, refresh,
+    time, stamp, day, status, modes, eventNames, cameraEditor, refresh, appleMobile,
   };
   if (!current() && !['system','alerts'].includes(section)) {
     root.append(empty('Нет камер', state.user.admin ? 'Подключите камеру с потоком RTSP.' : 'Обратитесь к владельцу для доступа к камерам.',
@@ -943,9 +943,13 @@ function systemView({root, signal}) {
 
 function canNotify() { return isSecureContext && typeof window.Notification?.requestPermission === 'function'; }
 function permitted() { return canNotify() && Notification.permission === 'granted'; }
-function permissionHint() {
-  const ios = 'standalone' in navigator || /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+function appleMobile() {
+  // Desktop WebKit can also expose standalone with a value of false.
+  return navigator.standalone === true || /iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function permissionHint() {
+  const ios = appleMobile();
   if (!isSecureContext) return 'Для уведомлений откройте OpenNVR по HTTPS с действующим сертификатом.';
   if (ios && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches) {
     return 'На iPhone и iPad откройте эту страницу в Safari. Нажмите «Поделиться» → «На экран Домой». Если есть переключатель «Открывать как веб-приложение», включите его. Запустите OpenNVR с экрана «Домой», войдите и откройте «Уведомления». Разрешите оповещения и нажмите «Включить в фоне».';

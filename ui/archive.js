@@ -4,6 +4,76 @@ function query(camera, [from,to]) {
   return '?' + new URLSearchParams({camera, from, to});
 }
 function videoUrl(id) { return './api/video/' + encodeURIComponent(id); }
+function clipName(ctx, camera, file) {
+  const name = camera.name.replace(/[^\p{L}\p{N}_-]+/gu,'_').slice(0,40);
+  return ['OpenNVR',name,ctx.day(file.start),ctx.time(file.start).replaceAll(':','-')].join('_')+'.mp4';
+}
+
+// Navigating to an MP4 can strand a Home Screen app in the system preview.
+// Prepare just the selected file. The second tap keeps share() inside a
+// fresh user gesture even when the recorder took a long time to respond.
+function saveOnPhone(ctx, parent, camera, file) {
+  const {el, action, btn, signal} = ctx;
+  const controller = new AbortController();
+  const title = 'Сохранить видео';
+  const name = clipName(ctx,camera,file);
+  const message = el('p',{role:'status'},'Загрузка ролика с регистратора…');
+  const buttons = el('div',{class:'stack'});
+  const close = () => dialog.close();
+  const dialog = el('dialog',{'aria-label':title},
+    el('div',{class:'row between'},el('h2',{},title),action('close','Закрыть',close)),
+    el('div',{class:'stack'},el('div',{},el('strong',{},name),
+      el('small',{},rangeLabel(ctx,file)+' · '+(file.size/1e6).toFixed(1)+' МБ')),
+    message,buttons));
+  signal.addEventListener('abort',close,{once:true});
+  dialog.onclose = () => {
+    controller.abort();
+    signal.removeEventListener('abort',close);
+    dialog.remove();
+  };
+  parent.append(dialog);
+  dialog.showModal();
+  function unavailable() {
+    message.textContent = 'Устройство не поддерживает сохранение этого файла. Откройте ссылку на запись в другом браузере и войдите в OpenNVR.';
+    const url = new URL('./',location.href);
+    url.hash = 'archive?' + new URLSearchParams({camera:camera.id,day:ctx.day(file.start),at:file.start});
+    const link = el('input',{readonly:true,value:url.href,'aria-label':'Ссылка на запись',onfocus:e=>e.target.select()});
+    buttons.replaceChildren(link);
+    if (navigator.clipboard?.writeText) buttons.append(btn('Скопировать ссылку',async () => {
+      try { await navigator.clipboard.writeText(url.href); message.textContent = 'Ссылка скопирована. Для просмотра нужен вход в OpenNVR.'; }
+      catch { link.select(); }
+    }));
+  }
+  async function prepare() {
+    buttons.replaceChildren();
+    message.textContent = 'Загрузка ролика с регистратора…';
+    try {
+      const {blob} = await ctx.request('video/'+encodeURIComponent(file.id),
+        {binary:true, signal:controller.signal, timeout:120000});
+      if (!dialog.open || signal.aborted) return;
+      if (blob.size !== file.size || blob.type !== 'video/mp4') throw new Error('Invalid video');
+      const data = {files:[new File([blob],name,{type:'video/mp4',lastModified:file.start})]};
+      if (navigator.canShare && !navigator.canShare(data)) return unavailable();
+      const share = btn('Открыть меню сохранения',async () => {
+        share.disabled = true;
+        try {
+          await navigator.share(data);
+          close();
+        } catch (e) {
+          if (e.name !== 'AbortError') message.textContent = 'Не удалось открыть меню. Повторите попытку или закройте окно.';
+        } finally { share.disabled = false; }
+      },'download','primary');
+      message.textContent = 'В меню выберите «Сохранить видео» или «Сохранить в Файлы».';
+      buttons.append(share);
+    } catch (e) {
+      if (!dialog.open || signal.aborted) return;
+      message.textContent = e.status === 404 ? 'Ролик больше недоступен.' : 'Не удалось загрузить ролик целиком.';
+      if (e.status !== 404) buttons.append(btn('Повторить',prepare,'refresh'));
+    }
+  }
+  if (typeof navigator.share === 'function') prepare();
+  else unavailable();
+}
 function rangeLabel(ctx, item) {
   const label = at => ctx.day(at) === ctx.state.day ? ctx.time(at) : ctx.stamp(at);
   return label(item.start) + ' – ' + (item.end ? label(item.end) : 'сейчас');
@@ -603,7 +673,12 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   skip.title = 'Переходить к следующему ролику без ожидания, сохраняя запись до и после движения';
   skip.setAttribute('aria-pressed',String(skipping()));
   const protect = ctx.btn('',toggleProtection);
-  const download = el('a',{class:'button square',download:true,'aria-label':'Скачать ролик',title:'Скачать'},ctx.icon('download'));
+  const mobileSave = ctx.appleMobile();
+  const download = mobileSave ? ctx.btn('Сохранить MP4', () => {
+    if (!current) return;
+    toggle(false);
+    saveOnPhone(ctx,player,active.camera,current);
+  },'download') : el('a',{class:'button square',download:true,'aria-label':'Скачать ролик',title:'Скачать ролик MP4'},ctx.icon('download'));
   const clips = clipList(ctx,open);
   const review = el('div',{class:'review',hidden:true},
     el('small',{},'Браузер не воспроизводит ролик. Доступны снимки и оригинал MP4.'),
@@ -698,8 +773,12 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
       range.textContent = active.failed ? 'Ошибка загрузки архива' : 'Нет записи в выбранное время';
     } else {
       const f = current;
-      download.href = videoUrl(f.id);
+      if (!mobileSave) {
+        download.href = videoUrl(f.id);
+        download.download = clipName(ctx,active.camera,f);
+      }
       protect.replaceChildren(ctx.icon(f.protected ? 'unlock' : 'lock'), f.protected ? 'Снять защиту' : 'Защитить');
+      protect.title = f.protected ? 'Разрешить автоматическую очистку этого ролика' : 'Сохранить этот ролик при автоматической очистке архива';
       protect.disabled = saved.has(f);
       const size = f.size < 100000 ? Math.ceil(f.size/1000)+' КБ' : (f.size/1e6).toFixed(1)+' МБ';
       range.textContent = (multiple ? active.camera.name+' · ' : '') + rangeLabel(ctx,f)+' · '+size;
