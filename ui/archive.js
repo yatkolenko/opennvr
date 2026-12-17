@@ -557,16 +557,20 @@ function tile(ctx, track, queue, media, multiple, select, fallback) {
   return {node, sync, stop, snapshot:() => snapshot, ready};
 }
 
-// Binary search avoids scanning thousands of segments on each clock tick.
-function locate(files, at) {
-  let lo = 0, hi = files.length;
+// Avoid scanning thousands of segments or events on each clock tick.
+function afterStart(items, at) {
+  let lo = 0, hi = items.length;
   while (lo < hi) {
     const i = (lo+hi) >> 1;
-    if (files[i].start <= at) lo = i+1;
+    if (items[i].start <= at) lo = i+1;
     else hi = i;
   }
-  const i = lo-1;
-  return {file:files[i]?.end > at ? files[i] : null,index:i,next:files[lo]};
+  return lo;
+}
+
+function locate(files, at) {
+  const i = afterStart(files,at)-1;
+  return {file:files[i]?.end > at ? files[i] : null,index:i,next:files[i+1]};
 }
 
 function clipList(ctx, choose) {
@@ -615,7 +619,7 @@ function clipList(ctx, choose) {
     filter.value = 'all';
     for (const [kind,files] of Object.entries(tags)) {
       files.clear();
-      const events = t.events.filter(e => e.kind === kind).sort((a,b) => a.start-b.start);
+      const events = t.events.filter(e => e.kind === kind);
       let i = 0;
       for (const f of t.files) {
         while (i < events.length && (events[i].end ?? Infinity) <= f.start) i++;
@@ -657,6 +661,8 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   const play = action('play','Воспроизвести', () => toggle(!playing),'transport');
   const prev = action('prev','Предыдущий ролик',() => open(before));
   const next = action('next','Следующий ролик',() => open(after));
+  const prevMotion = action('prev-motion','Предыдущее движение',() => goToMotion(earlierMotion));
+  const nextMotion = action('next-motion','Следующее движение',() => goToMotion(laterMotion));
   const chart = timeline(ctx,tracks,bounds,at => seek(at,playing), focus,previous?.span);
   const speeds = {1:'1×',2:'2×',5:'5×',10:'10×',16:'16×',20:'20×',30:'30×'};
   const speed = ctx.select('Скорость',speeds,speeds[state.prefs.speed] ? state.prefs.speed : 1, () => {
@@ -702,7 +708,9 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
     el('p',{class:'warning'}, 'Не все записи или метки загружены. Обновите архив.');
   const tools = el('div',{class:'archive-tools'},
     el('div',{class:'player-controls transport-bar'},
-      el('div',{class:'row tight'},prev,play,next,clock),
+      el('div',{class:'row tight transport-steps'},
+        el('div',{class:'row tight'},prev,play,next),
+        el('div',{class:'row tight motion-steps'},prevMotion,clock,nextMotion)),
       el('div',{class:'row tight transport-mode'},speed,singleSelection && skip,full)),
     !multiple && scrub, review);
   videos.append(tools);
@@ -717,6 +725,7 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   const last = Math.min(end, Math.max(...available.map(t => t.files.at(-1).end)))-1;
   const first = Math.max(start, Math.min(...available.map(t => t.files[0].start)));
   let current, before, after, playing = false, instant, timer, tickAt;
+  let motions, earlierMotion, laterMotion, lastJump;
   let hideTimer;
   function showControls() {
     clearTimeout(hideTimer);
@@ -804,6 +813,8 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   }
   function focus(id) {
     active = tracks.find(t => t.camera.id === id);
+    motions = active.events.filter(e => e.kind === 'motion' && e.start >= start && e.start < end);
+    lastJump = null;
     if (state.camera !== id) ctx.setArchiveCamera(id);
     for (const t of tracks) t.player.node.setAttribute('aria-pressed',String(t === active));
     chart.select(id);
@@ -816,6 +827,17 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
     clock.textContent = time(instant);
     clock.dataset.time = instant;
     chart.move(instant,force);
+    const index = afterStart(motions,instant);
+    laterMotion = motions[index];
+    earlierMotion = motions[index-1];
+    // A second Back tap during playback must not replay the same start
+    // just because the clock advanced a few ticks after the first tap.
+    if (earlierMotion && (earlierMotion.start === instant ||
+        (playing && earlierMotion.start === lastJump?.start && performance.now() < lastJump.until))) {
+      earlierMotion = motions[afterStart(motions,earlierMotion.start-1)-1];
+    }
+    prevMotion.disabled = !earlierMotion;
+    nextMotion.disabled = !laterMotion;
     for (const t of tracks) {
       const {file,index,next:later} = locate(t.files,instant);
       t.file = file;
@@ -834,7 +856,15 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
     review.hidden = !tracks.some(t => t.player.snapshot());
   }
   function open(file) { seek(file.start,true,false); }
+  function goToMotion(event) {
+    // A marker can outlive its recording. Land on the marker even when
+    // automatic gap skipping is on instead of jumping to an unrelated clip.
+    const resume = playing && event.start < last && !!locate(active.files,event.start).file;
+    seek(event.start,resume,false);
+    if (resume) lastJump = {start:event.start,until:performance.now()+1500};
+  }
   function seek(at,resume,allowSkip=true) {
+    lastJump = null;
     notice.textContent = '';
     instant = clamp(Math.round(at),start,end-1);
     if (allowSkip) advance(instant);
@@ -1001,7 +1031,10 @@ export function archiveView(ctx) {
         try {
           t.files = await request('archive'+params,{signal:local});
           if (local.aborted) return;
-          try { t.events = await request('events'+params,{signal:local}); }
+          try {
+            t.events = await request('events'+params,{signal:local});
+            t.events.sort((a,b) => a.start-b.start);
+          }
           catch { t.missingEvents = true; }
         } catch { t.failed = true; }
       }

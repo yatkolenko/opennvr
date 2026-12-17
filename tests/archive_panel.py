@@ -21,7 +21,7 @@ from isolation import source
 from system import TestServer, wait
 
 
-def seed(context, root):
+def seed(context, root, *, motion_jumps=False):
     port = source(context, root / "mode")
     path = root / "data"
     path.mkdir(mode=0o700)
@@ -50,6 +50,16 @@ def seed(context, root):
         for kind in ("restart", "stalled", "motion"):
             db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
                        (ids[0], base+500, base+(1500 if kind == "motion" else 500), kind))
+        if motion_jumps:
+            # Two distinct motion starts share the first clip. The third is in
+            # a gap on camera 0, while camera 1 has footage and its own markers.
+            # A motion that began before midnight overlaps the day but has
+            # no selectable start on this timeline.
+            for camera, offset, kind in [(0, -43200250, "motion"), (0, 2200, "restart"), (0, 4123, "motion"),
+                                         (0, duration+1300, "motion"), (1, duration+2400, "motion"),
+                                         (1, 4*duration+1200, "motion")]:
+                db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
+                           (ids[camera], base+offset, base+offset+500, kind))
         db.execute("INSERT INTO events(camera,start,end,kind) VALUES(?,?,?,?)",
                    (ids[0], base+duration*2, base+duration*3, "detector_fallback"))
     # Camera 0 lacks the middle clip. Camera 1 covers it. Both have a gap
@@ -145,10 +155,48 @@ def exercise(browser, service, ids, base, duration, day):
         page.wait_for_selector(".archive-time")
         assert clock() == base+duration*4
         skip = page.get_by_role("button", name="Пропускать паузы", exact=True)
+        previous_motion = page.get_by_role("button", name="Предыдущее движение", exact=True)
+        next_motion = page.get_by_role("button", name="Следующее движение", exact=True)
         speed = page.get_by_label("Скорость", exact=True)
         assert skip.get_attribute("aria-pressed") == "false" and speed.input_value() == "1"
         for size in [(390, 844), (844, 390), (320, 640)]:
             layout(*size)
+
+        # A manual jump visits an exact marker even with automatic gap
+        # skipping enabled. Paused navigation never starts playback.
+        scale = page.get_by_label("Масштаб шкалы", exact=True)
+        scale.select_option("minute")
+        check("document.querySelector('.scrub').max === '59999'")
+        assert next_motion.is_disabled()
+        skip.tap()
+        previous_motion.tap()
+        assert clock() == base+duration+1300 and next_motion.is_disabled()
+        assert "Нет записи" in page.locator(".archive-tile").inner_text()
+        previous_motion.tap()
+        assert clock() == base+4123
+        previous_motion.tap()
+        assert clock() == base+500 and previous_motion.is_disabled()
+        assert page.locator(".track-box .cursor").is_visible() and scale.input_value() == "minute"
+        scale.select_option("day")
+        check("document.querySelector('.scrub').max === '86399999'")
+        next_motion.tap()
+        assert clock() == base+4123
+        check("""(() => {
+          const v = document.querySelector('video');
+          return v.paused && !v.hidden && !v.seeking && Math.abs(v.currentTime-4.123) < .15;
+        })()""")
+        previous_motion.tap()
+        action("Воспроизвести")
+        next_motion.tap()
+        assert base+4123 <= clock() < base+duration
+        assert page.get_by_role("button", name="Пауза", exact=True).is_visible()
+        next_motion.tap()
+        assert clock() == base+duration+1300
+        assert page.get_by_role("button", name="Воспроизвести", exact=True).is_visible()
+        assert skip.get_attribute("aria-pressed") == "true"
+        skip.tap()
+        seek(base+duration*4)
+
         # A standalone phone may not expose the Fullscreen API. Keep the
         # original decoder, timeline and controls through both rotations.
         page.evaluate("""() => Object.defineProperty(document, 'fullscreenEnabled',
@@ -294,8 +342,23 @@ def exercise(browser, service, ids, base, duration, day):
         assert clock() == base+duration+800
         assert page.locator("#camera").input_value() == ids[1]
         assert page.locator("a[download]").get_attribute("href") != protected
+        # Only the selected track supplies motion targets. A single jump
+        # advances the common clock and both decoders past the shared gap.
+        assert previous_motion.is_disabled()
+        next_motion.click()
+        assert clock() == base+duration+2400
+        next_motion.click()
+        assert clock() == base+4*duration+1200 and next_motion.is_disabled()
+        check("""[...document.querySelectorAll('video')].slice(0,2).every(
+              v => !v.hidden && !v.seeking && Math.abs(v.currentTime-1.2) < .15)""")
+        previous_motion.click()
+        assert clock() == base+duration+2400
+        tiles.nth(2).click()
+        assert previous_motion.is_disabled() and next_motion.is_disabled()
+        seek(base+duration+800)
         page.select_option("#camera", ids[0])
         assert clock() == base+duration+800
+        assert previous_motion.is_enabled() and next_motion.is_enabled()
         seek(base+2*duration-500)
         action("Воспроизвести")
         check(f"+document.querySelector('.archive-time').dataset.time > {base+2*duration+100}")
@@ -400,14 +463,15 @@ def exercise(browser, service, ids, base, duration, day):
 
 def main():
     with tempfile.TemporaryDirectory() as temp, ExitStack() as context:
-        args = seed(context, Path(temp))
+        args = seed(context, Path(temp), motion_jumps=True)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel=os.getenv("OPENNVR_BROWSER", "chrome"))
             try:
                 exercise(browser, *args)
             finally:
                 browser.close()
-    print("Playback up to 30x, rate fallback, single and multi-camera gaps, zoom, touch, protection and previews passed")
+    print("Playback up to 30x, rate fallback, motion jumps, single and multi-camera gaps, "
+          "zoom, touch, protection and previews passed")
 
 
 if __name__ == "__main__":
