@@ -29,6 +29,8 @@ On phones, keep the main controls within thumb reach. Provide touch targets of a
 
 Support installation as a progressive web app (PWA). When offline, open the app shell and explain that the server is unavailable. Request push permission only when the user presses the notification button. Let users choose cameras, event types and quiet hours, send a test notification and unsubscribe. When a user opens a notification, verify access before opening the event at the correct camera and time.
 
+Use the camera name as the notification title. Show the event type, local date and time to the second in the body. Use the same time zone as the event list, including daylight saving changes. For recovery, use the end of the gap. If several events are grouped, display the latest eligible event and the number of additional events.
+
 ## Acceptance tests
 
 | Test | Expected result |

@@ -1306,6 +1306,7 @@ async fn asset(req: Request) -> Response {
     match req.uri().path() {
         "/" | "/index.html" => file!("index.html", "text/html; charset=utf-8"),
         "/app.js" => file!("app.js", "application/javascript"),
+        "/notifications.js" => file!("notifications.js", "application/javascript"),
         "/archive.js" => file!("archive.js", "application/javascript"),
         "/live.js" => file!("live.js", "application/javascript"),
         "/sw.js" => file!("sw.js", "application/javascript"),

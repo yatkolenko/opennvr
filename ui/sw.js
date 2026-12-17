@@ -1,12 +1,16 @@
+importScripts('./notifications.js');
+
 // Cache only the public shell, never API replies, footage or snapshots.
 const scope = self.registration.scope;
 const prefix = 'opennvr-' + scope + '-';
-const cache = prefix + '7';
-const shell = ['./','./app.js','./live.js','./archive.js','./style.css','./icon.svg','./manifest.webmanifest']
+const cache = prefix + '8';
+const shell = ['./','./app.js','./notifications.js','./live.js','./archive.js','./style.css','./icon.svg','./manifest.webmanifest']
   .map(path => new URL(path, scope).href);
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(cache).then(store => store.addAll(shell)));
+  // The new handler accepts older messages. Activate after the complete
+  // shell is available even if a dashboard tab stays open on this device.
+  event.waitUntil(caches.open(cache).then(store => store.addAll(shell)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
@@ -50,19 +54,10 @@ self.addEventListener('notificationclick', event => {
 });
 
 self.addEventListener('push', event => {
-  const labels = {
-    motion:'Движение', offline:'Нет связи', online:'Связь восстановлена',
-    auth:'Отказ в доступе', stalled:'Кадр застыл', storage:'Ошибка записи',
-    summary:'Новые события в журнале', test:'Проверка уведомлений',
-  };
   let payload;
   try { payload = event.data?.json(); } catch { return; }
-  if (!payload || !Object.hasOwn(labels,payload.kind)) return;
-  const {kind,camera,start} = payload;
-  const data = typeof camera === 'string' && Number.isFinite(start) ? {camera,start} : null;
-  const count = kind === 'summary' && Number.isSafeInteger(payload.count) ? ' · ' + payload.count : '';
-  event.waitUntil(self.registration.showNotification('OpenNVR', {
-    body:labels[kind] + count, icon:new URL('icon.svg',scope).href,
-    tag:'opennvr-' + kind + (data?.camera || ''), data,
-  }));
+  const message = cameraNotification(payload);
+  if (!message) return;
+  const {title, ...options} = message;
+  event.waitUntil(self.registration.showNotification(title, {...options, icon:new URL('icon.svg',scope).href}));
 });

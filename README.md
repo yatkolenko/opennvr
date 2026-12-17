@@ -83,6 +83,8 @@ Select the displayed time to enter hours, minutes and seconds. Use the timeline 
 
 On [iOS or iPadOS 16.4 or later](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/), add the HTTPS dashboard to the Home Screen, launch it from its icon and sign in. In **Notifications**, allow alerts, enable background delivery and send a delivery test. Check the selected cameras, event types and quiet hours. A local notification test alone does not verify background delivery. Disable alerts on a shared device before signing out, since a background subscription can outlive a session.
 
+Alerts show the camera name, event type and event date and time in the dashboard's selected time zone. A recovery alert shows when the stream returned. A grouped alert shows the latest event and how many others it covers. Tap the alert to open the corresponding camera and time in **Events**. Camera names can appear on the lock screen if the device allows notification previews.
+
 The panel checks the current browser's subscription with the recorder. It shows how many subscriptions the signed-in account has, including Apple browsers. That count can include a Mac. Provider acceptance of a test message does not confirm that the phone displayed it. Check notification permissions and Focus on the device. If a subscription has expired, enable background delivery again.
 
 ## Verification
@@ -102,6 +104,7 @@ python3 tests/reserve.py
 python3 tests/panel.py
 python3 tests/accounts.py
 python3 tests/account_panel.py
+python3 tests/notification_panel.py
 python3 tests/camera_panel.py
 python3 tests/archive_panel.py
 python3 tests/events_panel.py

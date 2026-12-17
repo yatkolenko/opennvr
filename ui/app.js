@@ -62,10 +62,9 @@ const statuses = {
   auth:'Проверьте доступ к камере', stalled:'Кадр застыл', storage:'Ошибка записи',
 };
 const eventNames = {
+  ...notificationLabels,
   detector_fallback:'Запись при сбое анализа движения',
-  motion:'Движение', offline:'Нет связи', stalled:'Кадр застыл', auth:'Отказ в доступе',
-  storage:'Ошибка записи', clock:'Изменение времени', restart:'Перезапуск',
-  online:'Связь восстановлена',
+  clock:'Изменение времени', restart:'Перезапуск',
 };
 let screen, session, view, toastId;
 function toast(message) {
@@ -1271,6 +1270,7 @@ function alertsView({root, signal}) {
     el('h2', {}, 'На этом устройстве'), status, counts,
     !enabled && !hint && canPush() && el('small', {}, 'Сначала разрешите оповещения. Затем нажмите «Включить в фоне», чтобы получать их при закрытой панели.'),
     canEnable && el('small', {}, 'Для фоновой доставки нужен интернет. Служба браузера получает зашифрованные уведомления без фотографий.'),
+    el('small', {}, 'На экране блокировки могут быть видны название камеры, событие и время.'),
     enabled && !cfg.device && !canPush() && el('small', {}, 'В этом браузере нет поддержки фоновой доставки.'),
     el('div', {class:'row wrap'}, canEnable && background, enabled && test, activate), warning,
     filters,
@@ -1287,7 +1287,8 @@ function alertsView({root, signal}) {
   function alerts(events) {
     const rows = events.filter(e => !state.camera || e.camera === state.camera)
       .sort((a,b) => b.start - a.start).slice(0,30)
-      .map(e => btn(el('span', {}, eventNames[e.kind] || 'Событие', el('small', {}, stamp(e.start))),
+      .map(e => btn(el('span', {}, eventNames[e.kind] || 'Событие',
+        el('small', {}, [state.cameras.find(c => c.id === e.camera)?.name, stamp(e.start)].filter(Boolean).join(' · '))),
         () => navigate('events',e.camera,e.start), 'events', 'list-row'));
     feed.replaceChildren(...(rows.length ? rows : [el('p',{},'Новых уведомлений нет')]));
   }
@@ -1322,16 +1323,20 @@ async function pollAlerts(signal) {
     const restored = old && !old.end && e.end && ['offline','stalled','auth'].includes(e.kind);
     const kind = restored ? 'online' : e.kind;
     if ((old && !restored) || (cfg.types ? !cfg.types.includes(kind) : !defaultTypes.includes(kind))) continue;
-    fresh.push({...e, kind, start:restored ? e.end : e.start});
+    const camera = state.cameras.find(c => c.id === e.camera);
+    if (camera) fresh.push({camera:e.camera, name:camera.name, kind, start:restored ? e.end : e.start});
   }
   if (!fresh.length) return;
   try {
-    if (gap > 30000 || fresh.length > 3 || fresh.some(e => now - e.start > 30000)) {
-      await notify('OpenNVR', {body:'Новых событий в журнале — ' + fresh.length, tag:'opennvr-summary'});
-    } else {
-      for (const e of fresh) {
-        await notify('OpenNVR', {body:eventNames[e.kind], tag:'opennvr-' + e.camera + e.kind, data:{camera:e.camera,start:e.start}});
-      }
+    const group = gap > 30000 || fresh.length > 3 || fresh.some(e => now - e.start > 30000);
+    const messages = group ? [{kind:'summary', count:fresh.length,
+      latest:fresh.reduce((a,b) => a.start >= b.start ? a : b)}] : fresh;
+    for (const payload of messages) {
+      if (signal.aborted) return;
+      const message = cameraNotification({...payload, zone});
+      if (!message) continue;
+      const {title, ...options} = message;
+      await notify(title, options);
     }
   } catch { toast('Браузер не смог показать уведомление'); }
 }

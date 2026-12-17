@@ -9,6 +9,7 @@ Only synthetic configurations, videos and interface screenshots belong in the so
 - The installer must never create a shared account with a known password. Provide initial owner setup, local sign-in, time-limited sessions, authorization for each resource and protection for requests that change data.
 - Import only allowed fields. Never run commands, follow action URLs, apply arbitrary flags or invoke handlers from imported profiles. Reject paths that escape the archive directory and prevent file overwrites through links.
 - Keep photos and links containing access keys out of notifications. Verify access to the event when the web app opens.
+- Include the display name only after checking the device subscription and current camera permissions. The encrypted Web Push payload includes the display name and time zone. The device may show the name on its lock screen. Disable notifications before handing a device to someone else.
 
 ## Remembered sessions
 

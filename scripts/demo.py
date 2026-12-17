@@ -24,7 +24,7 @@ ORIGIN = "https://demo.invalid"
 NOW = datetime(2026, 9, 24, 19, 14, 56, tzinfo=timezone.utc)
 MILLIS = int(NOW.timestamp() * 1000)
 NAMES = ["Front Door", "Gate", "Guest House", "Garden"]
-ASSETS = {"app.js", "live.js", "archive.js", "style.css", "icon.svg", "index.html",
+ASSETS = {"app.js", "live.js", "archive.js", "notifications.js", "style.css", "icon.svg", "index.html",
           "manifest.webmanifest"}
 LABELS = {
     "Онлайн": "Live View", "Архив": "Archive", "События": "Events",
