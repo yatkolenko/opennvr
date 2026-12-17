@@ -1,6 +1,7 @@
 //! Single local SQLite index. Only generated file names are ever opened.
 mod migration;
 mod retention;
+pub(crate) mod sessions;
 
 use crate::media;
 use anyhow::{Result, ensure};

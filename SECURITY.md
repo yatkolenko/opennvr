@@ -10,6 +10,12 @@ Only synthetic configurations, videos and interface screenshots belong in the so
 - Import only allowed fields. Never run commands, follow action URLs, apply arbitrary flags or invoke handlers from imported profiles. Reject paths that escape the archive directory and prevent file overwrites through links.
 - Keep photos and links containing access keys out of notifications. Verify access to the event when the web app opens.
 
+## Remembered sessions
+
+The optional 30-day login uses a persistent HttpOnly cookie scoped to the API. DSM marks it Secure. The recorder keeps a digest of the session identifier, the request verification token, the absolute expiry and an account binding in an authenticated, encrypted file under `secrets`. It rechecks the account and its camera grants on startup. A missing or unreadable file requires a new sign-in. Password and access changes revoke saved sign-ins for the affected user. Changing your own password leaves only the current session active, for at most 12 more hours.
+
+Treat backups as sensitive. When restoring a backup to a stopped instance, exclude `secrets/sessions.bin` to avoid restoring earlier sessions. Disable background notifications separately before handing a device to someone else.
+
 ## Before publishing
 
 1. Inspect the file list, including hidden files and media. Review Git history and the contents of the SPK package. Build releases from an explicit list of source files in a clean checkout.

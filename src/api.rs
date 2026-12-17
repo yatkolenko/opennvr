@@ -1,7 +1,7 @@
 //! All routes are relative to the application. DSM terminates TLS and strips the prefix.
 use crate::{
     recorder::{Feed, Service},
-    store::{Camera, Endpoint, id, now, private_file, valid_id},
+    store::{Camera, Endpoint, Store, id, now, private_file, sessions, valid_id},
     stream,
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -18,6 +18,7 @@ use rand::rngs::OsRng;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
@@ -50,6 +51,10 @@ fn password_ok(password: &str) -> bool {
     (12..=128).contains(&password.chars().count())
 }
 
+const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const REMEMBER_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+type Sessions = HashMap<sessions::Key, Session>;
+
 #[derive(Clone)]
 struct Session {
     name: String,
@@ -57,8 +62,12 @@ struct Session {
     cameras: Vec<String>,
     csrf: String,
     expires: Instant,
+    ticket: Option<Arc<sessions::Ticket>>,
 }
 impl Session {
+    fn active(&self) -> bool {
+        self.expires > Instant::now() && self.ticket.as_ref().is_none_or(|t| t.until > now())
+    }
     fn view(&self) -> Value {
         json!({"user":{"name":self.name,"admin":self.admin},"csrf":self.csrf,"setup":false})
     }
@@ -76,8 +85,8 @@ impl Session {
 struct Server {
     push: Option<crate::push::Push>,
     svc: Arc<Service>,
-    sessions: Mutex<HashMap<String, Session>>,
-    // Opaque tokens for open edit forms. Like sessions they expire on restart.
+    sessions: Mutex<Sessions>,
+    // Opaque tokens for open edit forms always expire on restart.
     revisions: Mutex<HashMap<String, String>>,
     attempts: Mutex<VecDeque<Instant>>,
     hashing: Arc<Semaphore>,
@@ -86,20 +95,87 @@ struct Server {
     edit: Arc<tokio::sync::Mutex<()>>,
     cookie: String,
 }
-fn cookie(headers: &HeaderMap) -> Option<&str> {
-    headers
+fn cookie(headers: &HeaderMap) -> Option<sessions::Key> {
+    let token = headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
-        .find_map(|s| s.trim().strip_prefix("opennvr_sid="))
+        .find_map(|s| s.trim().strip_prefix("opennvr_sid="))?;
+    Some(Sha256::digest(token).into())
+}
+fn restore_sessions(store: &Store) -> anyhow::Result<Sessions> {
+    let tickets = store.tickets()?;
+    let mut sessions = Sessions::new();
+    let db = store.conn();
+    let mut query = db.prepare("SELECT hash,admin,cameras FROM users WHERE name=?")?;
+    for ticket in tickets {
+        // Never start a fresh 30-day window on reboot or after a clock rollback.
+        let remaining = ticket.until.saturating_sub(now());
+        if !(1..=REMEMBER_TTL.as_millis() as i64).contains(&remaining) {
+            continue;
+        }
+        let row: Option<(String, bool, String)> = query
+            .query_row([&ticket.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((hash, admin, list)) = row else {
+            continue;
+        };
+        if sessions::account(&hash, admin, &list) != ticket.account {
+            continue;
+        }
+        sessions.insert(
+            ticket.key,
+            Session {
+                name: ticket.name.clone(),
+                admin,
+                cameras: serde_json::from_str(&list)?,
+                csrf: ticket.csrf.clone(),
+                expires: Instant::now() + Duration::from_millis(remaining as u64),
+                ticket: Some(Arc::new(ticket)),
+            },
+        );
+    }
+    Ok(sessions)
 }
 impl Server {
+    // The edit guard serializes all mutations. Keep the hot authentication
+    // lock out of fsync, including when a login or logout is cancelled.
+    fn update_tickets(
+        &self,
+        add: Option<&sessions::Ticket>,
+        revoke: impl Fn(&sessions::Ticket) -> bool,
+    ) -> Api<()> {
+        let current: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.ticket.clone())
+            .collect();
+        let mut next: Vec<_> = current
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|t| !revoke(t) && t.until > now())
+            .collect();
+        if let Some(ticket) = add {
+            if next.len() >= sessions::MAX_TICKETS {
+                return Err(Code::TOO_MANY_REQUESTS);
+            }
+            next.push(ticket);
+        } else if next.len() == current.len() {
+            return Ok(());
+        }
+        self.svc
+            .store
+            .save_tickets(&next)
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)
+    }
     fn auth(&self, h: &HeaderMap) -> Api<Session> {
         let sessions = self.sessions.lock().unwrap();
         sessions
-            .get(cookie(h).ok_or(Code::UNAUTHORIZED)?)
-            .filter(|s| s.expires > Instant::now())
+            .get(&cookie(h).ok_or(Code::UNAUTHORIZED)?)
+            .filter(|s| s.active())
             .cloned()
             .ok_or(Code::UNAUTHORIZED)
     }
@@ -178,16 +254,25 @@ impl Server {
         if let Some(push) = &self.push {
             push.revoke(name).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
         }
-        Ok(())
+        self.update_tickets(None, |t| t.name == name)
     }
     // Call while still holding the connection, after commit. A concurrent
     // /users read can never pair a new row with an old form token.
-    fn invalidate(&self, name: &str, keep_sid: Option<&str>) {
+    fn invalidate(&self, name: &str, keep_sid: Option<sessions::Key>) {
         self.revisions.lock().unwrap().remove(name);
-        self.sessions
-            .lock()
-            .unwrap()
-            .retain(|sid, s| s.name != name || Some(sid.as_str()) == keep_sid);
+        self.sessions.lock().unwrap().retain(|sid, s| {
+            if s.name != name {
+                return true;
+            }
+            if Some(*sid) != keep_sid {
+                return false;
+            }
+            // A self-service password change keeps only the current
+            // sign-in, never the ticket bound to the old password.
+            s.ticket = None;
+            s.expires = s.expires.min(Instant::now() + SESSION_TTL);
+            true
+        });
     }
     fn limit(&self) -> Api<()> {
         let mut queue = self.attempts.lock().unwrap();
@@ -283,6 +368,8 @@ struct Login {
     name: String,
     password: String,
     token: Option<String>,
+    #[serde(default)]
+    remember: bool,
 }
 async fn setup(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
     account(&a, true, move |a| {
@@ -310,7 +397,7 @@ async fn setup(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
             )
             .map_err(internal)?;
         let _ = std::fs::remove_file(path);
-        issue(a, data.name, true, vec![])
+        issue(a, data.name, true, vec![], None)
     })
     .await
 }
@@ -337,45 +424,85 @@ async fn login(State(a): State<App>, Json(data): Json<Login>) -> Api<Response> {
             let _ = hash(data.password);
             return Err(Code::FORBIDDEN);
         };
+        let account = data
+            .remember
+            .then(|| sessions::account(&digest, admin, &list));
         verify(data.password, digest)?;
         issue(
             a,
             data.name,
             admin,
             serde_json::from_str(&list).map_err(internal)?,
+            account,
         )
     })
     .await
 }
-fn issue(a: &App, name: String, admin: bool, cameras: Vec<String>) -> Api<Response> {
-    let mut sessions = a.sessions.lock().unwrap();
-    sessions.retain(|_, s| s.expires > Instant::now());
-    if sessions.len() >= 128 {
-        return Err(Code::TOO_MANY_REQUESTS);
+fn issue(
+    a: &App,
+    name: String,
+    admin: bool,
+    cameras: Vec<String>,
+    account: Option<sessions::Key>,
+) -> Api<Response> {
+    {
+        let mut sessions = a.sessions.lock().unwrap();
+        sessions.retain(|_, s| s.active());
+        if sessions.len() >= 128 {
+            return Err(Code::TOO_MANY_REQUESTS);
+        }
     }
     let sid = id();
+    let key = Sha256::digest(&sid).into();
+    let csrf = id();
+    let ttl = if account.is_some() {
+        REMEMBER_TTL
+    } else {
+        SESSION_TTL
+    };
+    let ticket = account.map(|account| {
+        Arc::new(sessions::Ticket {
+            key,
+            name: name.clone(),
+            csrf: csrf.clone(),
+            account,
+            until: now() + ttl.as_millis() as i64,
+        })
+    });
+    if let Some(t) = ticket.as_deref() {
+        a.update_tickets(Some(t), |_| false)?;
+    }
     let s = Session {
         name,
         admin,
         cameras,
-        csrf: id(),
-        expires: Instant::now() + Duration::from_secs(43200),
+        csrf,
+        expires: Instant::now() + ttl,
+        ticket,
     };
     let response = (
         [(
             header::SET_COOKIE,
-            format!("opennvr_sid={sid}; Max-Age=43200; {}", a.cookie),
+            format!("opennvr_sid={sid}; Max-Age={}; {}", ttl.as_secs(), a.cookie),
         )],
         Json(s.view()),
     )
         .into_response();
-    sessions.insert(sid, s);
+    a.sessions.lock().unwrap().insert(key, s);
     Ok(response)
 }
 async fn logout(State(a): State<App>, h: HeaderMap) -> Api<Response> {
-    let _lock = a.edit.lock().await;
     a.edit(&h, false)?;
-    a.sessions.lock().unwrap().remove(cookie(&h).unwrap());
+    account(&a, false, move |a| {
+        let session = a.edit(&h, false)?;
+        let key = cookie(&h).ok_or(Code::UNAUTHORIZED)?;
+        if session.ticket.is_some() {
+            a.update_tickets(None, |t| t.key == key)?;
+        }
+        a.sessions.lock().unwrap().remove(&key);
+        Ok(())
+    })
+    .await?;
     Ok((
         [(
             header::SET_COOKIE,
@@ -1127,8 +1254,8 @@ fn server(svc: Arc<Service>, secure: bool) -> App {
     };
     Arc::new(Server {
         push: crate::push::Push::start(svc.store.clone()).ok(),
+        sessions: Mutex::new(restore_sessions(&svc.store).unwrap_or_default()),
         svc,
-        sessions: Default::default(),
         revisions: Default::default(),
         attempts: Default::default(),
         hashing: Arc::new(Semaphore::new(2)),
@@ -1225,11 +1352,53 @@ mod tests {
         let app = server(Arc::new(Service::new(db)), false);
         assert!(app.push.is_some());
         let mut h = HeaderMap::new();
-        let issued = issue(&app, "synthetic".into(), true, vec![]).unwrap();
+        let issued = issue(&app, "synthetic".into(), true, vec![], None).unwrap();
         h.insert(header::COOKIE, issued.headers()[header::SET_COOKIE].clone());
 
         h.insert("X-CSRF", app.auth(&h).unwrap().csrf.parse().unwrap());
         (dir, app, h)
+    }
+
+    #[test]
+    fn remembered_sessions_require_an_unexpired_ticket_and_current_grants() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn()
+            .execute("INSERT INTO users VALUES('reader','synthetic',0,'[]')", [])
+            .unwrap();
+        let sid = id();
+        let mut ticket = sessions::Ticket {
+            key: Sha256::digest(&sid).into(),
+            name: "reader".into(),
+            csrf: id(),
+            account: sessions::account("synthetic", false, "[]"),
+            until: now() - 1,
+        };
+        store.save_tickets(&[&ticket]).unwrap();
+        assert!(restore_sessions(&store).unwrap().is_empty());
+        ticket.until = now() + REMEMBER_TTL.as_millis() as i64 + 60_000;
+        store.save_tickets(&[&ticket]).unwrap();
+        assert!(restore_sessions(&store).unwrap().is_empty());
+        ticket.until = now() + 60_000;
+        store.save_tickets(&[&ticket]).unwrap();
+        let restored = restore_sessions(&store).unwrap();
+        let session = &restored[&ticket.key];
+        assert!(session.active());
+        assert!(session.expires <= Instant::now() + Duration::from_secs(60));
+        assert_eq!(session.csrf, ticket.csrf);
+        for update in [
+            "UPDATE users SET admin=1",
+            "UPDATE users SET admin=0,cameras='[\"synthetic\"]'",
+            "UPDATE users SET cameras='[]',hash='replacement'",
+            "DELETE FROM users",
+        ] {
+            store.conn().execute(update, []).unwrap();
+            assert!(restore_sessions(&store).unwrap().is_empty());
+        }
     }
 
     async fn stall_database(
@@ -1362,6 +1531,7 @@ mod tests {
                 name: "synthetic".into(),
                 password: id(),
                 token: None,
+                remember: false,
             }),
         ));
         let mut readers: Vec<_> = (1..STORAGE_JOBS)

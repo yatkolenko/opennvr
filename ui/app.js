@@ -243,16 +243,21 @@ function login(setup, message) {
   document.title = 'OpenNVR';
   const username = nameInput(), password = passwordInput(setup);
   const token = input('password', {required:true, maxlength:128, autocomplete:'one-time-code'});
+  const remember = input('checkbox', {name:'remember'});
   const loginForm = formWithSubmit(setup ? 'Создать аккаунт' : 'Войти', async () => {
     const data = {name:username.value.trim(), password:password.value};
     if (setup) data.token = token.value.trim();
+    else if (remember.checked) data.remember = true;
     try { await start(await post(setup ? 'setup' : 'login', data)); }
     catch (e) {
       if (e.status === 403) throw new Error(setup ? 'Проверьте код установки' : 'Проверьте имя и пароль');
+      if (e.status === 503 && data.remember) throw new Error('Не удалось запомнить вход. Снимите флажок и войдите на 12 часов.');
       throw e;
     } finally { password.value = ''; }
   }, setup && field('Код установки', token), field('Имя пользователя', username),
-  field('Пароль', password, setup ? 'От 12 до 128 символов' : null));
+  field('Пароль', password, setup ? 'От 12 до 128 символов' : null),
+  !setup && el('label', {class:'check'}, remember, el('span', {}, 'Запомнить вход на 30 дней',
+    el('small', {}, 'Только на личном устройстве'))));
   app.append(el('div', {class:'gate'}, el('main', {class:'card auth stack'},
     brand(), el('h1', {}, setup ? 'Создание владельца' : 'Вход в систему'),
     message && el('p', {role:'alert'}, message),
@@ -652,7 +657,7 @@ function changePassword() {
       syncAlerts(true);
     }
   }, field('Имя пользователя', account), field('Текущий пароль', current), ...password.fields,
-  el('small', {}, 'Этот сеанс останется открытым. На других устройствах для получения уведомлений потребуется войти заново.'));
+  el('small', {}, 'Запомненные входы будут сброшены. Этот сеанс останется открытым не дольше 12 часов. На других устройствах потребуется войти заново.'));
   box.append(form);
   current.focus();
 }
