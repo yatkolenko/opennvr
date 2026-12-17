@@ -116,6 +116,21 @@ def exercise(page, root, port, source):
     assert "Загрузка камер" not in page.locator("body").inner_text()
     for dimensions in [(320, 640), (390, 844), (844, 390), (1360, 820)]:
         layout(*dimensions)
+    fullscreen = page.get_by_role("button", name="Полный экран", exact=True)
+    exit_full = page.get_by_role("button", name="Выйти из полного экрана", exact=True)
+    # Some headless browsers advertise fullscreen support but reject even
+    # a real click. In that case the same full-viewport player must work.
+    page.evaluate("""() => document.addEventListener('fullscreenerror',
+                  () => { window.fullscreenDenied = true; }, {once:true})""")
+    fullscreen.click()
+    wait("""!!document.querySelector('.screen.is-full') &&
+         (!document.fullscreenEnabled || window.fullscreenDenied ||
+          document.fullscreenElement === document.querySelector('.screen.is-full'))""")
+    wait("""document.querySelector('.is-full video').clientHeight === innerHeight &&
+         document.querySelector('.is-full video').clientWidth === innerWidth""")
+    exit_full.click()
+    wait("!document.fullscreenElement && !document.querySelector('.is-full,[inert]')")
+    assert page.evaluate("document.querySelector('video').currentTime > 1")
 
     (root / "mode").write_text("down")
     wait('document.querySelector(".badge")?.innerText === "Нет связи с камерой"')
@@ -224,6 +239,18 @@ def exercise(page, root, port, source):
     page.reload()
     page.wait_for_selector('.frame-info:has-text("Снимок")')
     wait('document.querySelector(".badge")?.innerText === "Снимки"')
+    layout(320, 640)
+    page.evaluate("Object.defineProperty(document,'fullscreenEnabled',{value:false})")
+    fullscreen.click()
+    page.set_viewport_size(dict(width=844, height=390))
+    wait("""[...document.querySelectorAll('.is-full canvas')].some(c =>
+             c.width && !c.hidden && c.clientWidth === innerWidth && c.clientHeight === innerHeight)""")
+    exit_full.click()
+    page.get_by_role("button", name="Все камеры", exact=True).click()
+    fullscreen.click()
+    wait("!!document.querySelector('.is-full .tile')")
+    page.keyboard.press("Escape")
+    assert not page.locator(".is-full,[inert]").count()
     layout(320, 640)
     page.click("#tab-archive")
     page.wait_for_selector(".review:not([hidden])")

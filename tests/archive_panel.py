@@ -149,6 +149,31 @@ def exercise(browser, service, ids, base, duration, day):
         assert skip.get_attribute("aria-pressed") == "false" and speed.input_value() == "1"
         for size in [(390, 844), (844, 390), (320, 640)]:
             layout(*size)
+        # A standalone phone may not expose the Fullscreen API. Keep the
+        # original decoder, timeline and controls through both rotations.
+        page.evaluate("""() => Object.defineProperty(document, 'fullscreenEnabled',
+                                                      {value:false, configurable:true})""")
+        at = clock()
+        page.get_by_role("button", name="На весь экран").tap()
+        check("!!document.querySelector('.archive-videos.is-full') && !document.fullscreenElement")
+        for width, height in [(320, 640), (844, 390), (390, 844)]:
+            page.set_viewport_size(dict(width=width, height=height))
+            check("""(() => {
+              const v = document.querySelector('.archive-videos.is-full video');
+              return v && v.clientWidth === innerWidth && v.clientHeight === innerHeight &&
+                [...document.querySelectorAll('.is-full :is(button,select,input)')].every(b => {
+                  const r = b.getBoundingClientRect();
+                  return !r.width || (r.width >= 44 && r.height >= 44 && r.left >= 0 &&
+                                      r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth);
+                });
+            })()""")
+        page.locator(".archive-time").tap()
+        page.wait_for_selector(".is-full dialog[open]")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog", state="detached")
+        page.get_by_role("button", name="Выйти из полного экрана").tap()
+        assert clock() == at and not page.locator(".is-full,[inert]").count()
+        page.evaluate("delete document.fullscreenEnabled")
         skip.tap()
         assert skip.get_attribute("aria-pressed") == "true"
         skip.tap()
@@ -216,6 +241,20 @@ def exercise(browser, service, ids, base, duration, day):
         at = clock()
         action("Все камеры")
         check("document.querySelectorAll('.archive-tile').length === 9")
+        # A rejected native request also leaves a usable player and exit.
+        page.locator(".archive-videos").evaluate("""el => {
+            el.requestFullscreen = () => Promise.reject(new Error('Unavailable'));
+        }""")
+        action("На весь экран")
+        page.set_viewport_size(dict(width=844, height=390))
+        check("""document.querySelectorAll('.is-full .archive-tile').length === 9 &&
+                 [...document.querySelectorAll('.archive-tile')].every(tile => {
+                    const r = tile.getBoundingClientRect();
+                    return r.height >= 100 && r.bottom <= innerHeight && r.right <= innerWidth;
+                 })""")
+        page.keyboard.press("Escape")
+        assert clock() == at and not page.locator(".is-full,[inert]").count()
+        layout(1360, 820)
         action("Следующие камеры")
         check("document.querySelectorAll('.archive-tile').length === 1")
         assert skip.count() == 0 and clock() == at

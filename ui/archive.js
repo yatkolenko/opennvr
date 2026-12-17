@@ -1,3 +1,5 @@
+import { fullscreen } from './live.js';
+
 function query(camera, [from,to]) {
   return '?' + new URLSearchParams({camera, from, to});
 }
@@ -619,20 +621,16 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   });
   const grid = el('div',{class:'archive-grid grid ' + (multiple ? tracks.length<=4 ? 'four' : 'all' : 'one')},
     tracks.map(t => t.player.node));
-  const full = action('full','На весь экран', async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await player.requestFullscreen();
-    } catch { ctx.toast('Полноэкранный режим недоступен'); }
-  });
-  full.hidden = !document.fullscreenEnabled;
+  const videos = el('div',{class:'archive-videos'},grid);
+  const full = fullscreen(ctx,videos);
   const warning = tracks.some(t => t.failed || t.missingEvents) &&
     el('p',{class:'warning'}, 'Не все записи или метки загружены. Обновите архив.');
-  const videos = el('div',{class:'archive-videos'},grid,
+  const tools = el('div',{class:'archive-tools'},
     el('div',{class:'player-controls transport-bar'},
       el('div',{class:'row tight'},prev,play,next,clock),
       el('div',{class:'row tight transport-mode'},speed,singleSelection && skip,full)),
     !multiple && scrub, review);
+  videos.append(tools);
   const controls = el('div',{class:'archive-navigation'},chart.node,
     el('div',{class:'row wrap between playback-options'},chart.center,ctx.btn('Обновить',reload,'refresh')),
     el('div',{class:'row wrap between legend'},
@@ -644,6 +642,17 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
   const last = Math.min(end, Math.max(...available.map(t => t.files.at(-1).end)))-1;
   const first = Math.max(start, Math.min(...available.map(t => t.files[0].start)));
   let current, before, after, playing = false, instant, timer, tickAt;
+  let hideTimer;
+  function showControls() {
+    clearTimeout(hideTimer);
+    tools.classList.remove('idle');
+    if (playing && videos.classList.contains('is-full')) {
+      hideTimer = setTimeout(() => tools.classList.add('idle'), 3000);
+    }
+  }
+  for (const event of ['pointermove','pointerdown','keydown','focusin'])
+    videos.addEventListener(event,showControls,{signal});
+  signal.addEventListener('abort', () => clearTimeout(hideTimer), {once:true});
   function jump() {
     const resume = playing;
     toggle(false);
@@ -675,7 +684,7 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
       dialog.remove();
       if (dialog.returnValue !== 'seek' && !signal.aborted && resume) toggle(true);
     };
-    player.append(dialog);
+    videos.append(dialog);
     dialog.showModal();
   }
   function step(ms) {
@@ -769,6 +778,7 @@ function library(ctx, tracks, bounds, previous, reload, singleSelection) {
     clearTimeout(timer);
     if (playing && !value) force = true;
     playing = Boolean(value && available.length && !document.hidden);
+    showControls();
     if (playing && instant >= last) {
       instant = first;
       notice.textContent = 'Переход к '+time(instant);

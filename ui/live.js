@@ -1,5 +1,58 @@
 const resource = (cam, kind) => 'cameras/' + encodeURIComponent(cam.id) + '/' + kind;
 
+// Expand the existing player in place. A Home Screen app can fill its
+// viewport even without the Fullscreen API, including when showing JPEGs.
+export function fullscreen({action, signal}, surface, label = 'На весь экран') {
+  const enter = action('full', label, open, 'enter-full');
+  const exit = action('close', 'Выйти из полного экрана', close, 'exit-full');
+  surface.append(exit);
+  const background = [];
+  let position;
+  async function open() {
+    if (position || signal.aborted) return;
+    position = [window.scrollX, window.scrollY];
+    // Keep out-of-view navigation out of the tab order in the fallback.
+    for (let node = surface; node !== document.body; node = node.parentElement) {
+      for (const other of node.parentElement.children) {
+        if (other !== node && other instanceof HTMLElement && !other.inert) {
+          other.inert = true;
+          background.push(other);
+        }
+      }
+    }
+    document.documentElement.classList.add('video-open');
+    surface.classList.add('is-full');
+    exit.focus({preventScroll:true});
+    if (document.fullscreenEnabled && surface.requestFullscreen) {
+      try {
+        await surface.requestFullscreen();
+        if (!position && document.fullscreenElement === surface) await document.exitFullscreen();
+      } catch { /* The in-app player is already expanded. */ }
+    }
+  }
+  function close() {
+    if (!position) return;
+    if (document.fullscreenElement === surface) document.exitFullscreen().catch(() => {});
+    surface.classList.remove('is-full');
+    document.documentElement.classList.remove('video-open');
+    for (const other of background) other.inert = false;
+    background.length = 0;
+    if (!signal.aborted) {
+      window.scrollTo(...position);
+      enter.focus({preventScroll:true});
+    }
+    position = null;
+  }
+  surface.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement !== surface) close();
+  }, {signal});
+  document.addEventListener('keydown', event => {
+    if (position && event.key === 'Escape' && !document.querySelector('dialog[open]')) close();
+  }, {signal});
+  signal.addEventListener('abort', close, {once:true});
+  return enter;
+}
+
 function waitFor(target, event, signal) {
   return new Promise((resolve, reject) => {
     function clear() {
@@ -140,16 +193,7 @@ function focusPlayer(ctx, cam, step) {
   }
   zoom(0);
   swipes(stream, step, signal);
-  const full = action('full', 'Полный экран', async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (stream.requestFullscreen) await stream.requestFullscreen();
-      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
-      else throw new Error();
-    } catch { ctx.toast('Браузер не поддерживает полный экран'); }
-  });
-  const exit = action('full', 'Выйти из полного экрана', () => document.exitFullscreen(), 'exit-full');
-  stream.append(exit);
+  const full = fullscreen(ctx, stream, 'Полный экран');
   const left = action('prev', 'Предыдущая камера', () => step(-1));
   const right = action('next', 'Следующая камера', () => step(1));
   left.disabled = right.disabled = state.cameras.length < 2;
@@ -312,9 +356,11 @@ export function liveView(ctx) {
   if (main) {
     root.append(el('div', {class:layout === 'focus' ? 'monitor' : 'single'}, main.player, cards.length ? grid : null));
   } else {
-    root.append(grid, el('div', {class:'row wrap between legend'},
+    const gallery = el('div', {class:'live-grid'}, grid);
+    root.append(gallery, el('div', {class:'row wrap between legend'},
       el('small', {}, 'Снимки · время получения'),
-      el('div', {class:'row'}, action('prev','Предыдущая камера',() => step(-1)), action('next','Следующая камера',() => step(1)))));
+      el('div', {class:'row'}, action('prev','Предыдущая камера',() => step(-1)),
+        action('next','Следующая камера',() => step(1)), fullscreen(ctx, gallery, 'Полный экран'))));
     swipes(grid, step, signal);
   }
   let media;
