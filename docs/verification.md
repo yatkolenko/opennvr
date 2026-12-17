@@ -37,9 +37,15 @@ The player tests check rotation and restoration with the Fullscreen API disabled
 
 The archive test records a synthetic counter, reuses its MP4 files at controlled times and exercises the embedded dashboard in Chrome. It checks decoded playback at 16×, 20× and 30×, including a simulated rate rejection. The single-camera checks exercise jumping to the next file and stopping on the final frame. A ten-camera selection verifies that the last page still uses the shared playback clock when only one tile is visible. The number of simultaneous streams a phone can decode depends on the device, codec and resolution.
 
+The motion controls test uses two starts within one clip, a marker with no footage and a motion event that began the previous day. It checks the playback time, decoded frame position, zoom, pause state, gap skipping and the effect of selecting a different camera in a grid.
+
 Motion tests compare synthetic scenes with a global brightness shift, local movement, stationary regions and both changes at once. The recorder estimates a shift only if at least 70% of the samples move in the same direction by eight or more luminance levels and over half the samples fall within 14 levels of the median change. It counts only pixels that exceed the change threshold before and after compensation. The tests do not establish a false alarm rate for a specific camera.
 
-The optional per-camera filter runs when at least 90% of the 160 by 120 samples brighten or darken together by at least eight levels. It checks the median change in each 20 by 20 block. A block qualifies if the median has the same direction and a magnitude of at least eight, and more than half of the changes are within 14 levels of it. The detector ignores differences within 24 levels of that local median. The test checks a nonuniform flash, an object moving during the flash and a change confined to one zone.
+The optional local exposure filter runs when at least 90% of the 160 by 120 samples brighten or darken together by at least eight levels. It checks the median change in each 20 by 20 block. A block qualifies if the median has the same direction and a magnitude of at least eight, and more than half of the changes are within 14 levels of it. The detector ignores differences within 24 levels of that local median. The test checks a nonuniform flash, an object moving during the flash and a change confined to one zone.
+
+The independent headlight filter measures changes greater than 16 luminance levels outside the union of all zones. It requires at least 6% of the full grid to change there, with at least 80 such samples in each of three or more 40 by 40 tiles. A zone that reached its motion threshold is suppressed only if at least 80% of its changed samples moved in one direction and the opposite count is below one third of the zone's trigger threshold. An unfiltered trigger in any other zone still counts. Without a drawn zone there is no outside area.
+
+Synthetic tests cover a passing beam, its disappearance, a mixed change during a flash, a local change crossing the zone boundary, adjacent zones and the full frame. The filter uses brightness differences. It cannot identify vehicles or people.
 
 ## Slow storage
 
@@ -71,6 +77,6 @@ Tests have yet to cover 72 hours of continuous operation under the target load, 
 | Browser and PWA | Both use the API. Neither keeps a local copy of the tables or participates in replication. |
 | Other applications and clients | OpenNVR leaves existing recorder databases unchanged. The project has no external replicas or local Designer database. |
 
-The optional `local_exposure` flag lives inside the existing camera JSON. Older records default to false. An edit that omits the flag preserves its current value. The `detector_fallback` incident uses the existing text field for event types. Neither addition changes the SQLite schema. Older clips are not relabeled.
+The optional `local_exposure` and `headlight_filter` flags live inside the existing camera JSON. Missing flags default to false. An edit that omits either flag preserves its current value. The `detector_fallback` incident uses the existing text field for event types. These changes leave the SQLite schema intact. Older clips are not relabeled.
 
 Before upgrading schema version 1, the service creates a private copy of the index named `index.v1.sqlite` and checks its integrity. The copy contains neither video nor the device key. Restoring an instance requires a consistent copy of the entire data directory made while the service is stopped. The device key is required to decrypt connection settings and subscriptions. Keep secrets and backups outside the source tree.

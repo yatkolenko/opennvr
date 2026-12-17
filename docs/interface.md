@@ -15,8 +15,9 @@ On phones, keep the main controls within thumb reach. Provide touch targets of a
 
 ## Recordings and events
 
-- Show each camera's recording mode as continuous, motion-triggered or off. Let users draw zones on a fresh frame, adjust sensitivity and test motion detection.
+- Show each camera's recording mode as continuous, motion-triggered or off. Let users draw zones on a fresh frame, adjust sensitivity and test motion detection. Offer independent filters for exposure changes and headlight glare. Explain why the headlight filter needs a drawn zone and warn that movement during a flash can be missed.
 - Combine a calendar, a day timeline, motion markers and navigation between clips in the archive. Offer 1×, 2×, 5×, 10×, 16×, 20× and 30× playback. Keep the selected speed when switching clips. Show sampled frames with their timestamps when a browser rejects a high rate.
+- Place separate controls for motion starts on either side of the playback time. Follow the active camera and retain the current zoom, speed and pause state. Disable a direction with no more starts on the selected day. If footage is missing, pause at the requested marker even when automatic gap skipping is on.
 - Keep all visible camera tracks on one clock. Mark missing footage on the affected tile. Offer automatic gap skipping only for a single selected camera. Keep the clock running through all gaps in a grid. Distinguish motion, loss of analysis, stream loss and recorder restarts.
 - Let users enter an exact local time, including a choice of occurrence when the clock moves back. Support zoom controls, mouse wheel and pinch gestures. Keep a cursor visible when users resize the timeline.
 - Highlight recordings on the timeline using the actual start and end times of the video. Leave gaps empty. Show an error if the list of recordings fails to load. In “Skip gaps” mode, advance to the next clip and show the time of the jump.
