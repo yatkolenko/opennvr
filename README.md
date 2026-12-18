@@ -127,3 +127,11 @@ The second test kills the local recorder while seven streams are writing. It res
 The system test creates an isolated directory and a loopback video source. It kills only the test process and decodes each recovered file. It leaves the host network, power supply and cameras undisturbed. The first Rust build fetches dependencies. Once Cargo has cached them, you can build with `CARGO_NET_OFFLINE=true`.
 
 [Architecture](docs/plan.md) · [Failure scenarios](docs/reliability.md) · [Interface](docs/interface.md) · [Security and publication](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## Project information
+
+[Report a vulnerability privately](https://github.com/yatkolenko/opennvr/security/advisories/new) · [Release history](CHANGELOG.md) · [Community guidelines](CODE_OF_CONDUCT.md)
+
+## License
+
+You can build and run the official project for personal, noncommercial use free of charge. To suggest a change, submit a pull request from your fork. Independent redistribution and commercial use require separate permission. Contact [Dmytro Yatkolenko](https://github.com/yatkolenko) for a written commercial agreement before using the project to earn revenue. See the [full terms](LICENSE). Third-party licenses still apply.

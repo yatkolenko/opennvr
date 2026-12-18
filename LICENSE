@@ -1,0 +1,46 @@
+OpenNVR personal use license
+
+Copyright (c) 2026 Dmytro Yatkolenko
+
+Scope
+
+These terms cover the original code, documentation and assets in
+https://github.com/yatkolenko/opennvr that their copyright holders make
+available under this license. Third-party components and materials keep
+their own licenses. These terms do not limit rights granted by those
+licenses, by GitHub's Terms of Service or by applicable law.
+
+Personal use
+
+You may download, build, install and run the official project for your own
+personal, noncommercial use at no charge. You may make copies for that
+purpose and adjust local settings, build configuration and signing details
+as needed to run it on your devices. Keep this license and the copyright
+notices with your copies.
+
+Proposing changes
+
+You may fork the repository and modify, build and test the project to
+prepare and submit a pull request to the official repository above. Only
+Dmytro Yatkolenko decides which proposals enter the official project.
+This permission does not authorize distributing independent versions,
+sharing builds or operating a service for others.
+
+Contributors retain their copyright. If you submit a contribution, you
+must have the right to do so. You grant Dmytro Yatkolenko permission to
+review, adapt, include and distribute it as part of the official project
+under these terms, without a fee. Commercial rights in contributions
+require separate permission from the relevant rights holders.
+
+Commercial use
+
+You must obtain a separate written agreement with Dmytro Yatkolenko
+before any commercial use, including selling copies, providing paid
+hosting, bundling the software with a paid product or earning advertising
+revenue from its use. The agreement must specify compensation to Dmytro
+Yatkolenko. A pull request or its acceptance grants no commercial rights.
+
+All rights not expressly granted are reserved. To the extent allowed by
+applicable law, the software is provided as is, without warranties or an
+obligation to provide support. You are responsible for any third-party
+services you choose to use.
