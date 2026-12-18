@@ -2,6 +2,7 @@
 """Reject deployment data in the index, commits or release text. Never print matches."""
 import argparse
 import hashlib
+import os
 import pathlib
 import re
 import subprocess
@@ -47,10 +48,26 @@ def git(*cmd):
     return subprocess.check_output(["git", *cmd])
 
 
+def github_test_merge():
+    # GitHub assigns the author of its temporary PR merge. That address can
+    # differ from the contributor's. Both parents still need the full audit.
+    if (os.getenv("GITHUB_ACTIONS") == "true"
+            and os.getenv("GITHUB_EVENT_NAME") == "pull_request"
+            and re.fullmatch(r"refs/pull/[0-9]+/merge", os.getenv("GITHUB_REF", ""))):
+        head = git("rev-parse", "HEAD").strip()
+        if (head.decode() == os.getenv("GITHUB_SHA")
+                and len(git("show", "-s", "--format=%P", "HEAD").split()) == 2):
+            return head
+    return None
+
+
 if args.history:
+    test_merge = github_test_merge()
     for sha in git("rev-list", "--all").splitlines():
         content = git("show", "-s", "--format=%an %ae %cn %ce %B", sha)
         check("metadata", content)
+        if sha == test_merge:
+            continue
         for email in git("show", "-s", "--format=%ae %ce", sha).split():
             if not email.endswith((b"@users.noreply.github.com", b"@github.com")):
                 sys.exit("Review commit email privacy before publishing")
