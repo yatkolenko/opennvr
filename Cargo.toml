@@ -19,7 +19,7 @@ hkdf = "0.12"
 jiff = {version = "0.2", features = ["tzdb-bundle-always"]}
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "ecdh", "std"] }
 reqwest = {version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "http2"]}
-sha2 = "0.10"
+sha2 = "0.11"
 anyhow = "1"
 argon2 = "0.5"
 async-stream = "0.3"
