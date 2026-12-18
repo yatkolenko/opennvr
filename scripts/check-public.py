@@ -69,7 +69,9 @@ if args.history:
         if sha == test_merge:
             continue
         for email in git("show", "-s", "--format=%ae %ce", sha).split():
-            if not email.endswith((b"@users.noreply.github.com", b"@github.com")):
+            if email.lower() != b"dmitry.yatkolenko.work@gmail.com" and not email.endswith(
+                (b"@users.noreply.github.com", b"@github.com")
+            ):
                 sys.exit("Review commit email privacy before publishing")
     refs = {line.split(b" ", 1)[0] for line in git("rev-list", "--objects", "--all").splitlines()}
     for sha in refs:

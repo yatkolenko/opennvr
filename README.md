@@ -130,6 +130,8 @@ The system test creates an isolated directory and a loopback video source. It ki
 
 ## Project information
 
+Created and maintained by [Dmytro Yatkolenko](mailto:dmitry.yatkolenko.work@gmail.com).
+
 [Report a vulnerability privately](https://github.com/yatkolenko/opennvr/security/advisories/new) · [Release history](CHANGELOG.md) · [Community guidelines](CODE_OF_CONDUCT.md)
 
 ## License

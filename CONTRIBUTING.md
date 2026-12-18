@@ -5,7 +5,7 @@ Open a pull request from a fork and target `main`. Describe the problem, how you
 ## Before opening a pull request
 
 1. Reproduce the problem with the [synthetic RTSP camera](tests/rtsp_fixture.py). Never publish deployment settings, camera URLs, recordings or screenshots from a real installation. See the [security policy](SECURITY.md).
-2. Use your GitHub-provided noreply email for both the author and committer fields. Keep changes focused. Use English for code comments, documentation and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). The installed dashboard uses Russian labels. Keep the corresponding browser assertions and English demo translations in sync.
+2. If you are contributing from a fork, use GitHub's noreply address for both Git email fields. The project also accepts the maintainer's published developer address. Keep changes focused. Use English for code comments, documentation and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). The installed dashboard uses Russian labels. Keep the corresponding browser assertions and English demo translations in sync.
 3. Run the [verification commands](README.md#verification) for the affected components. Include the build features and test results in your pull request. Note any checks you could not run.
 4. Review the staged diff and run `python3 scripts/check-public.py`. Check the full branch with `python3 scripts/check-public.py --history` and `gitleaks git --redact --log-opts=--all` before pushing. Keep your local instructions and deployment files outside the commit.
 
