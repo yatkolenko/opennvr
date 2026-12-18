@@ -2,6 +2,10 @@
 
 Only synthetic configurations, videos and interface screenshots belong in the source tree. Use a local generator and fictional names for demos. Never publish actual addresses, location data, camera names, zone boundaries, user accounts, exported files, video frames, signing keys or push subscriptions. Keep even encrypted backups outside the repository.
 
+## Reporting a vulnerability
+
+[Report a vulnerability privately](https://github.com/yatkolenko/opennvr/security/advisories/new) to Dmytro Yatkolenko. Include the affected revision, impact and the shortest reproduction you can provide with synthetic input. Keep security details out of public issues and pull requests. Omit private camera addresses, credentials and real footage.
+
 ## Implementation requirements
 
 - Store instance settings, secrets and media separately. Generate keys on the device during installation. Restrict access to the dedicated service account using filesystem permissions. Support restoring keys from a separate backup and starting automatically after a power failure.
