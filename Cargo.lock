@@ -1284,7 +1284,7 @@ dependencies = [
  "libc",
  "openh264",
  "p256",
- "rand 0.8.8",
+ "rand 0.10.5",
  "reqwest",
  "retina",
  "rusqlite",

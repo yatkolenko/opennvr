@@ -32,7 +32,7 @@ futures-util = "0.3"
 jpeg-encoder = "0.6"
 libc = "0.2"
 openh264 = "0.9"
-rand = "0.8"
+rand = "0.10"
 retina = { version = "0.4.22", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
