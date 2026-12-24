@@ -274,8 +274,19 @@ def run(root, server, port):
     assert status["detector_size"] == [320, 240] and status["last_detector_input"]
     control("down")
     wait(lambda: s("cameras")[0]["status"] == "offline")
+    # Replacing a disconnected worker must preserve the open incident until
+    # the first usable frame. A second failed connection is the same outage.
+    def open_links():
+        return [e["id"] for e in s("events" + query)
+                if e["kind"] in ("offline", "stalled") and e["end"] is None]
+
+    gap, = wait(open_links)
+    s("cameras", dict(camera, id=cid))
+    wait(lambda: s("cameras")[0]["status"] == "offline")
+    assert open_links() == [gap]
     control("live")
     wait(ready, 60)
+    assert not open_links()
     events = s("events" + query)
     assert all(any(e["kind"] == k and e["end"] is not None for e in events) for k in ("offline", "stalled", "restart"))
     control("still")

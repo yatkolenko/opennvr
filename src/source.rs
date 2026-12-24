@@ -118,6 +118,22 @@ enum Phase {
     Rtp,
 }
 
+// Retina only exposes the text of the underlying connect error. The DSM
+// binary links musl, whose messages differ from glibc's for the same errno.
+// Keep both RTSP clients on the same fixed set of public diagnostics.
+pub(crate) fn connect_reason(cause: &str) -> &'static str {
+    let message = cause.split_once(" (os error ").map_or(cause, |(s, _)| s);
+    match message {
+        "Connection refused" => "tcp_refused",
+        "No route to host" | "Host is unreachable" | "Host is down" => "tcp_unreachable",
+        "Network is unreachable" | "Network unreachable" | "Network is down" => "tcp_network",
+        "Connection timed out" | "Operation timed out" => "tcp_timeout",
+        "Permission denied" | "Operation not permitted" => "tcp_denied",
+        _ if cause.starts_with("failed to lookup address") => "dns",
+        _ => "tcp_connect",
+    }
+}
+
 impl Phase {
     // Retina exposes RTSP status codes, but its transport errors are opaque.
     // Match known prefixes locally. Never return the peer's text or address.
@@ -127,19 +143,7 @@ impl Phase {
         }
         let text = error.to_string();
         if let Some(cause) = text.strip_prefix("Unable to connect to RTSP server: ") {
-            return if cause.starts_with("Connection refused") {
-                "tcp_refused"
-            } else if cause.starts_with("No route to host")
-                || cause.starts_with("Network is unreachable")
-            {
-                "tcp_unreachable"
-            } else if cause.starts_with("Connection timed out") {
-                "tcp_timeout"
-            } else if cause.starts_with("failed to lookup address") {
-                "dns"
-            } else {
-                "tcp_connect"
-            };
+            return connect_reason(cause);
         }
         if text.starts_with("wrong ssrc") {
             return "rtp_ssrc";

@@ -99,7 +99,10 @@ function connection(c) {
   }
   const hint = {
     codec_h265:'Формат H.265 этого потока недоступен в текущей сборке', no_video:'Нет видеодорожки', auth:'Отказ в доступе',
-    tcp_refused:'Соединение отклонено', tcp_unreachable:'Камера вне сети',
+    tcp_connect:'Регистратор не смог установить TCP-соединение с камерой',
+    tcp_refused:'Соединение отклонено', tcp_unreachable:'Адрес камеры недоступен с регистратора',
+    tcp_network:'Сеть камеры недоступна с регистратора', tcp_timeout:'Истекло время подключения к камере',
+    tcp_denied:'Система запретила подключение к камере', dns:'Не удалось определить IP-адрес камеры',
     waiting_key:'Ожидание ключевого кадра', missing_parameters:'Нет параметров видеопотока',
     h264_fmtp:'Нет параметров H.264', h265_fmtp:'Нет параметров H.265',
     h264_clock:'Частота RTP отличается от 90 кГц', h265_clock:'Частота RTP отличается от 90 кГц',
@@ -1324,7 +1327,8 @@ async function pollAlerts(signal) {
     const kind = restored ? 'online' : e.kind;
     if ((old && !restored) || (cfg.types ? !cfg.types.includes(kind) : !defaultTypes.includes(kind))) continue;
     const camera = state.cameras.find(c => c.id === e.camera);
-    if (camera) fresh.push({camera:e.camera, name:camera.name, kind, start:restored ? e.end : e.start});
+    if (!camera || (restored && camera.paused)) continue;
+    fresh.push({camera:e.camera, name:camera.name, kind, start:restored ? e.end : e.start});
   }
   if (!fresh.length) return;
   try {

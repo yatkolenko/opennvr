@@ -19,6 +19,28 @@ fn synthetic(port: u16) -> Input {
 }
 
 #[test]
+fn classifies_connect_errors_from_dsm_and_desktop_without_exposing_details() {
+    for (cause, expected) in [
+        ("Host is unreachable (os error 113)", "tcp_unreachable"),
+        ("No route to host (os error 65)", "tcp_unreachable"),
+        ("Host is down (os error 112)", "tcp_unreachable"),
+        ("Network unreachable (os error 101)", "tcp_network"),
+        ("Network is unreachable (os error 51)", "tcp_network"),
+        ("Operation timed out (os error 110)", "tcp_timeout"),
+        ("Connection timed out (os error 110)", "tcp_timeout"),
+        ("Connection refused (os error 61)", "tcp_refused"),
+        ("Permission denied (os error 13)", "tcp_denied"),
+        (
+            "failed to lookup address information: example.invalid",
+            "dns",
+        ),
+        ("unknown error for example.invalid:554", "tcp_connect"),
+    ] {
+        assert_eq!(connect_reason(cause), expected);
+    }
+}
+
+#[test]
 fn recognizes_hvcc_even_when_offset_four_matches_avcc() {
     let mut config = vec![
         1, 1, 0x60, 0, 0xff, 0, 0x90, 0, 0, 0, 0, 0, 60, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 15,

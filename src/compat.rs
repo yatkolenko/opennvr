@@ -312,7 +312,7 @@ impl Wire {
     async fn open(url: &Url) -> Result<(Self, Track, Url)> {
         let io = TcpStream::connect((url.host_str().ok_or("invalid")?, url.port().unwrap_or(554)))
             .await
-            .map_err(|_| "tcp_connect")?;
+            .map_err(|e| crate::source::connect_reason(&e.to_string()))?;
         let mut wire = Self {
             io: BufReader::new(io),
             session: String::new(),

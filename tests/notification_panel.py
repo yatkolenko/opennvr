@@ -88,7 +88,8 @@ def foreground(browser, server):
     server.request("cameras", dict(name="Counter B", url="rtsp://127.0.0.1:18554/stream",
                                    paused=True, mode="off", sensitivity=50, pre=5, post=90,
                                    priority=5, days=0, zones=[]))
-    camera = server.request("cameras")[0]["id"]
+    profile, = server.request("cameras")
+    camera = profile["id"]
     page = browser.new_page(timezone_id="UTC", service_workers="block")
     assert page.request.post(server.origin+"/api/login", data=server.owner).ok
     page.add_init_script("""
@@ -106,6 +107,9 @@ def foreground(browser, server):
     # newer than a motion event that sorts ahead of it by start time.
     end = int(datetime(2024, 12, 17, 13, 47, 9, tzinfo=timezone.utc).timestamp()*1000)
     events = [dict(id=1, camera=camera, kind="offline", start=end-60000)]
+    # Keep the actual source paused. Only the dashboard sees the simulated return.
+    profile.update(paused=False, status="online")
+    page.route("**/api/cameras", lambda route: route.fulfill(json=[profile]))
     page.route("**/api/notifications", lambda route: route.fulfill(json=events))
     page.goto(server.origin+"/#alerts")
     page.locator(".list-row").filter(has_text="Counter B").wait_for(timeout=10000)
@@ -118,6 +122,17 @@ def foreground(browser, server):
     assert notice["title"] == "Counter B"
     assert notice["body"] == "Связь восстановлена · 17.12 · 15:47:09 · ещё 1"
     assert notice["data"] == dict(camera=camera, start=end)
+    # Closing a gap by pausing the camera must not announce recovery.
+    events.insert(0, dict(id=3, camera=camera, kind="offline", start=end+10000))
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    wait(lambda: page.evaluate("shown.length === 2"))
+    profile.update(paused=True, status="paused")
+    events[0]["end"] = end+20000
+    events.insert(0, dict(id=4, camera=camera, kind="motion", start=end+15000))
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    wait(lambda: page.evaluate("shown.length >= 3"))
+    last, = page.evaluate("shown.slice(2)")
+    assert last["body"] == "Движение · 17.12 · 15:47:24"
     page.context.close()
 
 
