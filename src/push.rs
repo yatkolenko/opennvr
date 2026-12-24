@@ -711,10 +711,19 @@ impl Cursor {
         // A gap changes in place on reconnect. Check only the tracked row
         // IDs, never scan an archive accumulated over months.
         if count < 128 {
-            let mut closed = db.prepare_cached("SELECT end FROM events WHERE id=?")?;
+            let mut closed = db.prepare_cached(
+                "SELECT e.end, coalesce(json_extract(c.config, '$.paused'), 0)
+                 FROM events e JOIN cameras c ON c.id=e.camera
+                 WHERE e.id=? AND e.end IS NOT NULL",
+            )?;
             self.gaps.retain(|camera, id| {
-                if let Ok(Some(start)) = closed.query_row([*id], |row| row.get::<_, Option<i64>>(0))
+                if let Ok((start, paused)) =
+                    closed.query_row([*id], |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)))
                 {
+                    // Pausing ends the outage without receiving a frame.
+                    if paused {
+                        return false;
+                    }
                     notices.push(Notice {
                         camera: camera.clone(),
                         kind: "online".into(),
@@ -1058,6 +1067,18 @@ mod tests {
         assert_eq!(notices[0].kind, "online");
         assert_eq!(notices[0].start, 3);
         assert!(cursor.poll(&db).unwrap().is_empty());
+
+        let gap = db.start_event(&camera, "offline", 4).unwrap();
+        assert_eq!(cursor.poll(&db).unwrap()[0].kind, "offline");
+        db.conn()
+            .execute(
+                r#"UPDATE cameras SET config='{"paused":true}' WHERE id=?"#,
+                [&camera],
+            )
+            .unwrap();
+        db.end_event(gap, 5).unwrap();
+        assert!(cursor.poll(&db).unwrap().is_empty());
+        assert!(cursor.gaps.is_empty());
     }
 
     #[test]

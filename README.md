@@ -42,6 +42,8 @@ Owners manage accounts under **System → Users**. A viewer can see selected cam
 
 To inspect an existing camera, go to **System → Cameras** and select its pencil icon. Owners can see each stream's host and port, the format of the received video and whether credentials are configured. OpenNVR keeps URL paths, query strings, usernames and passwords on the recorder. Select **Change connection** only to replace a setting. Enter the full RTSP URL for each stream you want to replace. Leaving a field blank preserves its current value. Use the explicit removal controls to disable the second stream or clear credentials.
 
+If cameras stop recording after a network restart, compare the saved addresses with the router's current DHCP leases. A phone app may still reach a camera whose local address changed. OpenNVR retries the configured address. Verify each camera's identity before sending credentials to a new address. Update both stream URLs on the existing camera to keep its archive and motion zones. Check the live image against an earlier recording and play a new clip. To keep addresses stable, reserve each camera's IP for its MAC address on the DHCP server.
+
 To transfer ownership, create or promote a second owner and verify that account in a separate browser session. Then remove the original account or change its role. The service rejects attempts to delete or demote the last owner. Changing another user's password or access ends their sessions and revokes their subscriptions. Recordings stay with the recorder.
 
 ## Reviewing video

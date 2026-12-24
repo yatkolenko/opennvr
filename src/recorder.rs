@@ -60,16 +60,20 @@ pub struct Service {
     pub wake: watch::Sender<u64>,
     pub started: Instant,
 }
+type Gap = (i64, &'static str);
+
 struct Worker {
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    writer: JoinHandle<Option<Gap>>,
 }
 impl Worker {
-    async fn stop(self) {
+    async fn stop(self) -> Option<Gap> {
         self.stop.send_replace(true);
         for task in self.tasks {
             let _ = task.await;
         }
+        self.writer.await.unwrap_or_default()
     }
 }
 
@@ -124,14 +128,21 @@ impl Service {
         let store = self.store.clone();
         let (c, ep) =
             tokio::task::spawn_blocking(move || store.endpoint(&c).map(|ep| (c, ep))).await??;
-        if let Some(old) = workers.remove(&c.id) {
-            old.stop().await;
-        }
+        // Reconnecting after an edit must not strand the old outage in the
+        // archive. Hand it over only after the previous writer has drained.
+        let gap = match workers.remove(&c.id) {
+            Some(old) => old.stop().await,
+            None => None,
+        };
         let store = self.store.clone();
         let camera = c.id.clone();
         let last = tokio::task::spawn_blocking(move || -> Result<Option<i64>> {
             if c.paused {
-                store.online(&camera, now())?;
+                let t = now();
+                store.online(&camera, t)?;
+                if let Some((event, _)) = gap {
+                    store.end_event(event, t)?;
+                }
             }
             Ok(store.conn().query_row(
                 "SELECT max(end) FROM clips WHERE camera=?",
@@ -240,8 +251,9 @@ impl Service {
         }));
         let store = self.store.clone();
         let cid = c.id.clone();
-        tasks.push(tokio::task::spawn_blocking(move || {
+        let writer = tokio::task::spawn_blocking(move || {
             let mut r = Recorder::new(c, store, feed);
+            r.gap = gap;
             while let Some((event, budget)) = incoming.blocking_recv() {
                 drop(budget);
                 if r.handle(event).is_err() {
@@ -254,8 +266,16 @@ impl Service {
             r.clear_motion(now());
             r.end_fallback(now());
             let _ = r.feed.live.send(None);
-        }));
-        workers.insert(cid, Worker { stop, tasks });
+            r.gap
+        });
+        workers.insert(
+            cid,
+            Worker {
+                stop,
+                tasks,
+                writer,
+            },
+        );
         Ok(())
     }
 }
@@ -549,7 +569,7 @@ struct Recorder {
     buffered: usize,
     avcc: Bytes,
     active: Option<(i64, Instant)>,
-    gap: Option<(i64, &'static str)>,
+    gap: Option<Gap>,
     since: Instant,
     anchor: Option<(i64, i64)>,
     retry: Option<Instant>,
