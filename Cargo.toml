@@ -14,7 +14,7 @@ cc = { version = "1", optional = true }
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
-h264-reader = "0.9"
+h264-reader = "0.10"
 hkdf = "0.12"
 jiff = {version = "1.1", features = ["tzdb-bundle-always"]}
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "ecdh", "std"] }
